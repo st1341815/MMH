@@ -2709,3 +2709,40 @@ model MmhSchemaMeta {
 
   @@map("_mmh_schema_meta")
 }
+
+// ─── [FORK] 操作日志 ──────────────────────────────────────────────────────────
+// 设置 → 系统与维护 → 操作日志（catalog id: operation-logs）。
+//
+// 写入方是 src/proxy.ts 的写请求闸门：任何非 GET 的 /api/v1 请求（以及设置页的
+// server action 提交）在通过登录/只读校验后落一条记录，业务代码不需要逐个埋点。
+// 只追加新模型、不给 Household / User 加反向关系，保持与上游 schema 的冲突面最小。
+model OperationLog {
+  id          String   @id @default(cuid())
+  createdAt   DateTime @default(now())
+  /// 账簿快照：列表按账簿隔离查询；空白表示发生在账簿上下文之外
+  householdId String?
+  /// 操作人快照：用户改名或删除后日志仍然可读
+  userId      String?
+  username    String?
+  /// 模块 / 动作：由 src/lib/server/operation-log/route-map.ts 由路径推导的中文名
+  module      String
+  action      String
+  method      String
+  path        String
+  /// 查询串（已按白名单裁剪，避免把密钥写进日志）
+  query       String?
+  /// submitted（已提交）/ denied（被登录或只读校验拦下）/ failed（调用方自报失败）
+  result      String   @default("submitted")
+  statusCode  Int?
+  durationMs  Int?
+  ip          String?
+  userAgent   String?
+  /// 补充说明：拒绝原因、手工埋点写入的摘要等
+  detail      String?
+
+  @@index([createdAt])
+  @@index([householdId, createdAt])
+  @@index([module, createdAt])
+  @@index([result, createdAt])
+  @@map("operation_logs")
+}

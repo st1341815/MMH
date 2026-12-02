@@ -194,6 +194,15 @@
           "apiRefs": ["/api/v1/settings/backup/inspect"]
         },
         {
+          "id": "operation-logs",
+          "label": "操作日志",
+          "description": "查看谁在什么时候改动了哪个模块的数据，可按时间、模块、结果筛选",
+          "icon": "scroll-text",
+          "surfaces": ["web"],
+          "webHref": "/settings/operation-logs",
+          "apiRefs": ["/api/v1/settings/operation-logs"]
+        },
+        {
           "id": "system-update",
           "label": "系统更新",
           "description": "Docker、飞牛、群晖等部署形态的版本检查与更新",

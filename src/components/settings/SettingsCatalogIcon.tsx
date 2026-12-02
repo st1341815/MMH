@@ -15,6 +15,8 @@ import {
   Mail,
   Palette,
   RefreshCw,
+  // [FORK] 操作日志
+  ScrollText,
   Server,
   Settings,
   Shield,
@@ -40,6 +42,8 @@ const ICONS = {
   mail: Mail,
   palette: Palette,
   "refresh-cw": RefreshCw,
+  // [FORK] 操作日志
+  "scroll-text": ScrollText,
   server: Server,
   shield: Shield,
   "shield-check": ShieldCheck,

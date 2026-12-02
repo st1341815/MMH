@@ -16,6 +16,9 @@ import {
   verifyVerifiedSessionValue,
 } from "@/lib/server/session-cookies";
 import { resolveSessionUser } from "@/lib/server/session-user";
+// [FORK] 操作日志：写请求统一落一条记录（设置 → 系统与维护 → 操作日志）
+import { recordOperation, type OperationLogResult } from "@/lib/server/operation-log";
+import { describeOperation, summarizeQuery } from "@/lib/server/operation-log/route-map";
 
 const CACHE_TTL = 5_000;
 const LOOKUP_TIMEOUT_MS = 1_200;
@@ -206,8 +209,41 @@ function writeDeniedResponse(req: NextRequest, status: number, code: string, mes
   return new NextResponse(message, { status, headers: { "content-type": "text/plain" } });
 }
 
-function isAllowedReadOnlyMutation(req: NextRequest): boolean {
-  const { pathname, searchParams } = req.nextUrl;
+/**
+ * [FORK] 操作日志：为一次写请求记一条日志。
+ *
+ * 只处理「写方法 + 需要留痕的路径」（判定在 operation-log/route-map.ts 里）。
+ * 记录是 fire-and-forget 的：不 await、不抛错，绝不因为日志拖慢或打断请求。
+ * 只在会话已通过登录校验的分支调用，未认证的请求不记录，避免被刷爆日志表。
+ */
+function logWriteRequest(
+  req: NextRequest,
+  identity: { userId?: string | null; username?: string | null; householdId?: string | null },
+  extra?: { result?: OperationLogResult; statusCode?: number | null; detail?: string | null },
+) {
+  const pathname = req.nextUrl.pathname;
+  const descriptor = describeOperation(req.method, pathname);
+  if (!descriptor) return;
+  const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
+  const ip = forwardedFor.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+  void recordOperation({
+    module: descriptor.module,
+    action: descriptor.action,
+    method: req.method,
+    path: pathname,
+    query: summarizeQuery(req.nextUrl.search),
+    householdId: identity.householdId ?? null,
+    userId: identity.userId ?? null,
+    username: identity.username ?? null,
+    result: extra?.result ?? "submitted",
+    statusCode: extra?.statusCode ?? null,
+    ip,
+    userAgent: req.headers.get("user-agent"),
+    detail: extra?.detail ?? null,
+  });
+}
+
+function isAllowedReadOnlyMutation(req: NextRequest): boolean {  const { pathname, searchParams } = req.nextUrl;
   if (
     pathname === "/api/v1/auth/logout" ||
     pathname === "/api/v1/auth/verify" ||
@@ -287,6 +323,12 @@ export async function proxy(req: NextRequest) {
   const cookieUserId = req.cookies.get(USER_ID_COOKIE)?.value?.trim();
   const verified = verifyVerifiedSessionValue(req.cookies.get(VERIFIED_COOKIE)?.value, cookieUserId);
   if (verified.ok) {
+    // [FORK] 操作日志的会话快照：用户名与账簿直接取自 cookie，避免为日志多查一次库
+    const logIdentity = {
+      userId: verified.userId,
+      username: req.cookies.get(USERNAME_COOKIE)?.value ?? null,
+      householdId: req.cookies.get(HOUSEHOLD_COOKIE)?.value ?? null,
+    };
     if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS" && !isAllowedReadOnlyMutation(req)) {
       const role = await getSessionWriteRole(req, verified.userId);
       if (role === "unknown") {
@@ -297,6 +339,11 @@ export async function proxy(req: NextRequest) {
           hasUsernameCookie: Boolean(req.cookies.get(USERNAME_COOKIE)?.value),
           hasHouseholdCookie: Boolean(req.cookies.get(HOUSEHOLD_COOKIE)?.value),
         });
+        logWriteRequest(req, logIdentity, {
+          result: "denied",
+          statusCode: 401,
+          detail: "登录状态已失效，写操作被拦下",
+        });
         return writeDeniedResponse(
           req,
           401,
@@ -306,9 +353,15 @@ export async function proxy(req: NextRequest) {
       }
       if (role === "readOnly") {
         console.error("[proxy] Write access denied - read-only account:", { pathname, method: req.method });
+        logWriteRequest(req, logIdentity, {
+          result: "denied",
+          statusCode: 403,
+          detail: "只读账号的写操作被拦下",
+        });
         return writeDeniedResponse(req, 403, "READ_ONLY", "当前账号为只读账号，无法修改数据。");
       }
     }
+    logWriteRequest(req, logIdentity);
     return NextResponse.next();
   }
 
@@ -322,6 +375,12 @@ export async function proxy(req: NextRequest) {
           { status: 403 },
         );
       }
+      // [FORK] 外部 API Key / MCP 的写操作同样留痕
+      logWriteRequest(req, {
+        userId: null,
+        username: "外部 API Key",
+        householdId: req.cookies.get(HOUSEHOLD_COOKIE)?.value ?? null,
+      });
       return NextResponse.next();
     }
     return NextResponse.json(

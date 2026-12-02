@@ -180,6 +180,8 @@ const SETTINGS_ITEM_LABEL_KEYS: Record<string, string> = {
   display: "settings.display",
   database: "settings.database",
   "backup-inspect": "settings.backupInspect",
+  // [FORK] 操作日志
+  "operation-logs": "settings.operationLogs",
   "system-update": "settings.systemUpdate",
   feedback: "settings.feedback",
   sponsor: "settings.sponsor",
@@ -207,6 +209,8 @@ const SETTINGS_ITEM_DESCRIPTION_KEYS: Record<string, string> = {
   "color-scheme": "settings.item.color-scheme.desc",
   database: "settings.item.database.desc",
   "backup-inspect": "settings.item.backup-inspect.desc",
+  // [FORK] 操作日志
+  "operation-logs": "settings.item.operation-logs.desc",
   "system-update": "settings.item.system-update.desc",
   feedback: "settings.item.feedback.desc",
   sponsor: "settings.item.sponsor.desc",

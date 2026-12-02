@@ -14,6 +14,8 @@ import {
 import { getUserSessionDays, issueSessionCookies } from "@/lib/server/session-issue";
 import type { SessionAuthMethod } from "@/lib/server/session-cookies";
 import { deleteSystemSetting } from "@/lib/server/system-setting";
+// [FORK] 操作日志：登录成功留痕
+import { recordOperation } from "@/lib/server/operation-log";
 
 const LEGACY_PASSWORD_KEY = LEGACY_ACCESS_PASSWORD_KEY;
 // SQLite may need to load the bundled native driver on the first desktop login.
@@ -256,6 +258,21 @@ async function resolveMmhLoginUsers(email: string, password: string, householdId
  */
 async function issueSessionResponse(req: NextRequest, user: LoginUser, authMethod: SessionAuthMethod) {
   const response = NextResponse.json({ ok: true, username: user.name, householdId: user.householdId });
+  // [FORK] 操作日志：这里是所有登录方式（密码 / MMH 账号 / 飞牛）签发会话的唯一出口
+  const loginIp = (req.headers.get("x-forwarded-for") ?? "").split(",")[0]?.trim() || req.headers.get("x-real-ip");
+  void recordOperation({
+    module: "登录",
+    action: "登录成功",
+    method: "POST",
+    path: req.nextUrl.pathname,
+    householdId: user.householdId ?? null,
+    userId: user.id,
+    username: user.name,
+    result: "success",
+    ip: loginIp || null,
+    userAgent: req.headers.get("user-agent"),
+    detail: `登录方式：${authMethod}`,
+  });
   issueSessionCookies(
     response,
     {
