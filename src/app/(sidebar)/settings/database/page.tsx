@@ -151,7 +151,7 @@ type RestoreProgressState = {
 };
 
 type AutoBackupFrequencyType = "daily" | "weekly" | "interval";
-type AutoBackupDestination = "local" | "webdav" | "ftp" | "smb";
+type AutoBackupDestination = "local" | "webdav" | "ftp" | "smb" | "s3";
 
 type AutoBackupRemote = {
   url: string;
@@ -161,6 +161,9 @@ type AutoBackupRemote = {
   directory: string;
   secure: boolean;
   domain: string;
+  bucket: string;
+  region: string;
+  forcePathStyle: boolean;
 };
 
 const DEFAULT_AUTO_BACKUP_REMOTE: AutoBackupRemote = {
@@ -171,6 +174,9 @@ const DEFAULT_AUTO_BACKUP_REMOTE: AutoBackupRemote = {
   directory: "",
   secure: true,
   domain: "",
+  bucket: "",
+  region: "",
+  forcePathStyle: true,
 };
 
 type AutoBackupConfig = {
@@ -1854,6 +1860,7 @@ export default function DatabaseSettingsPage() {
                 <option value="webdav">{t("settings.autoBackup.destination.webdav")}</option>
                 <option value="ftp">{t("settings.autoBackup.destination.ftp")}</option>
                 <option value="smb">{t("settings.autoBackup.destination.smb")}</option>
+                <option value="s3">{t("settings.autoBackup.destination.s3")}</option>
               </select>
             </div>
 
@@ -1906,13 +1913,31 @@ export default function DatabaseSettingsPage() {
                         ? t("settings.autoBackup.remote.urlPlaceholder.webdav")
                         : autoBackup.destination === "smb"
                           ? t("settings.autoBackup.remote.urlPlaceholder.smb")
-                          : t("settings.autoBackup.remote.urlPlaceholder.ftp")
+                          : autoBackup.destination === "s3"
+                            ? t("settings.autoBackup.remote.urlPlaceholder.s3")
+                            : t("settings.autoBackup.remote.urlPlaceholder.ftp")
                     }
                     onChange={(event) => updateAutoBackupRemote({ url: event.target.value })}
                     autoComplete="off"
                     className="mt-1 h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-700"
                   />
                 </div>
+                {autoBackup.destination === "s3" ? (
+                  <div>
+                    <AutoBackupFieldLabel
+                      text={t("settings.autoBackup.remote.bucket")}
+                      hint={t("settings.autoBackup.tip.bucket")}
+                    />
+                    <input
+                      type="text"
+                      value={autoBackup.remote.bucket}
+                      placeholder={t("settings.autoBackup.remote.bucketPlaceholder")}
+                      onChange={(event) => updateAutoBackupRemote({ bucket: event.target.value })}
+                      autoComplete="off"
+                      className="mt-1 h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-700"
+                    />
+                  </div>
+                ) : null}
                 <div>
                   <AutoBackupFieldLabel
                     text={t("settings.autoBackup.remote.directory")}
@@ -1932,8 +1957,16 @@ export default function DatabaseSettingsPage() {
                 </div>
                 <div>
                   <AutoBackupFieldLabel
-                    text={t("settings.autoBackup.remote.username")}
-                    hint={t("settings.autoBackup.tip.username")}
+                    text={
+                      autoBackup.destination === "s3"
+                        ? t("settings.autoBackup.remote.accessKey")
+                        : t("settings.autoBackup.remote.username")
+                    }
+                    hint={
+                      autoBackup.destination === "s3"
+                        ? t("settings.autoBackup.tip.accessKey")
+                        : t("settings.autoBackup.tip.username")
+                    }
                   />
                   <input
                     type="text"
@@ -1945,8 +1978,16 @@ export default function DatabaseSettingsPage() {
                 </div>
                 <div>
                   <AutoBackupFieldLabel
-                    text={t("settings.autoBackup.remote.password")}
-                    hint={t("settings.autoBackup.tip.password")}
+                    text={
+                      autoBackup.destination === "s3"
+                        ? t("settings.autoBackup.remote.secretKey")
+                        : t("settings.autoBackup.remote.password")
+                    }
+                    hint={
+                      autoBackup.destination === "s3"
+                        ? t("settings.autoBackup.tip.secretKey")
+                        : t("settings.autoBackup.tip.password")
+                    }
                   />
                   <input
                     type="password"
@@ -1985,6 +2026,22 @@ export default function DatabaseSettingsPage() {
                           />
                         </div>
                       ) : null}
+                      {autoBackup.destination === "s3" ? (
+                        <div>
+                          <AutoBackupFieldLabel
+                            text={t("settings.autoBackup.remote.region")}
+                            hint={t("settings.autoBackup.tip.region")}
+                          />
+                          <input
+                            type="text"
+                            value={autoBackup.remote.region}
+                            placeholder={t("settings.autoBackup.remote.regionPlaceholder")}
+                            onChange={(event) => updateAutoBackupRemote({ region: event.target.value })}
+                            autoComplete="off"
+                            className="mt-1 h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-700"
+                          />
+                        </div>
+                      ) : null}
                       {autoBackup.destination === "smb" ? (
                         <div>
                           <AutoBackupFieldLabel
@@ -1999,6 +2056,21 @@ export default function DatabaseSettingsPage() {
                             autoComplete="off"
                             className="mt-1 h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-sm text-slate-700"
                           />
+                        </div>
+                      ) : null}
+                      {autoBackup.destination === "s3" ? (
+                        <div className="flex items-center gap-2 sm:col-span-2">
+                          <input
+                            id="auto-backup-path-style"
+                            type="checkbox"
+                            checked={autoBackup.remote.forcePathStyle}
+                            onChange={(event) => updateAutoBackupRemote({ forcePathStyle: event.target.checked })}
+                            className="h-4 w-4 rounded border-slate-300"
+                          />
+                          <label htmlFor="auto-backup-path-style" className="text-xs text-slate-600">
+                            {t("settings.autoBackup.remote.pathStyle")}
+                          </label>
+                          <SettingsInfoHint text={t("settings.autoBackup.tip.pathStyle")} />
                         </div>
                       ) : null}
                       {autoBackup.destination !== "smb" ? (

@@ -123,7 +123,9 @@ function normalizeAutoBackupConfig(raw: unknown): AutoBackupConfig {
   let keepCount = Number(obj.keepCount ?? DEFAULT_CONFIG.keepCount);
   if (!Number.isInteger(keepCount) || keepCount < 1 || keepCount > 100) keepCount = DEFAULT_CONFIG.keepCount;
   const destination: BackupDestination =
-    obj.destination === "webdav" || obj.destination === "ftp" || obj.destination === "smb" ? obj.destination : "local";
+    obj.destination === "webdav" || obj.destination === "ftp" || obj.destination === "smb" || obj.destination === "s3"
+      ? obj.destination
+      : "local";
   return {
     enabled: obj.enabled === true,
     frequencyType,

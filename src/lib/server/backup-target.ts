@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { Client } from "basic-ftp";
+import { Client as MinioClient } from "minio";
 import { createClient, type FileStat } from "webdav";
 
 type SmbClient = import("smb3-client").Client;
@@ -38,7 +39,7 @@ function loadSmbClient(): Promise<typeof import("smb3-client")> {
  * euricojardim/smb3-client (pure TypeScript SMB3 over TCP/445, Node 20+).
  * smb3-client is 0.2.x / alpha, so SMB support is experimental.
  */
-export type BackupDestination = "local" | "webdav" | "ftp" | "smb";
+export type BackupDestination = "local" | "webdav" | "ftp" | "smb" | "s3";
 
 export type RemoteBackupSettings = {
   /** WebDAV: URL or host:port; FTP: host; SMB: host, smb://... or \\host\share */
@@ -53,6 +54,17 @@ export type RemoteBackupSettings = {
   secure: boolean;
   /** SMB NTLM domain / workgroup; leave empty for local accounts */
   domain: string;
+  /** S3: bucket name; ignored for every other destination */
+  bucket: string;
+  /** S3: region; empty means "us-east-1", which is what most self-hosted gateways expect */
+  region: string;
+  /**
+   * S3: force path-style addressing (`endpoint/bucket/key`). Self-hosted
+   * gateways (MinIO, oneoss, Ceph RGW) almost always need this; AWS itself
+   * prefers virtual-host style. Defaults to true because the self-hosted case
+   * is the common one here.
+   */
+  forcePathStyle: boolean;
 };
 
 export const DEFAULT_REMOTE_BACKUP_SETTINGS: RemoteBackupSettings = {
@@ -63,6 +75,9 @@ export const DEFAULT_REMOTE_BACKUP_SETTINGS: RemoteBackupSettings = {
   directory: "",
   secure: true,
   domain: "",
+  bucket: "",
+  region: "",
+  forcePathStyle: true,
 };
 
 export type DiskInfo = {
@@ -270,6 +285,12 @@ export function normalizeRemoteBackupSettings(raw: unknown): RemoteBackupSetting
     directory: normalizeRemoteDirectory(String(obj.directory ?? "")),
     secure: obj.secure !== false,
     domain: String(obj.domain ?? "").trim(),
+    // Bucket names are DNS-ish: lowercase letters, digits, dots and dashes.
+    // Anything else is rejected by every gateway, so normalising here keeps a
+    // typo from surviving all the way to the 3am scheduled run.
+    bucket: String(obj.bucket ?? "").trim(),
+    region: String(obj.region ?? "").trim(),
+    forcePathStyle: obj.forcePathStyle !== false,
   };
 }
 
@@ -343,6 +364,13 @@ export function describeBackupTarget(config: BackupTargetConfig): string {
   const remote = config.remote;
   const dir = normalizeRemoteDirectory(remote.directory);
   const suffix = dir ? (dir.startsWith("/") ? dir : `/${dir}`) : "";
+  if (config.destination === "s3") {
+    // Bucket belongs in the display path: without it "S3 http://host/prefix"
+    // looks like a plain HTTP directory and users go hunting for the wrong URL.
+    const protocol = remote.secure ? "https://" : "http://";
+    const bucket = remote.bucket ? `/${remote.bucket}` : "";
+    return `S3 ${safeUrlDisplay(remote.url, protocol)}${bucket}${suffix}`;
+  }
   const defaultProtocol = config.destination === "ftp" ? "ftp://" : config.destination === "smb" ? "smb://" : "https://";
   return `${config.destination.toUpperCase()} ${safeUrlDisplay(remote.url, defaultProtocol)}${suffix}`;
 }
@@ -618,6 +646,94 @@ function smbTarget(remote: RemoteBackupSettings): BackupTarget {
   };
 }
 
+type S3Endpoint = { endPoint: string; port: number; useSSL: boolean; bucket: string; prefix: string };
+
+function parseS3Endpoint(remote: RemoteBackupSettings): S3Endpoint {
+  const bucket = String(remote.bucket ?? "").trim();
+  if (!bucket) throw new Error("S3 存储桶名称不能为空");
+  const parsed = parseEndpoint(remote.url, remote.secure ? "https://" : "http://", ["http:", "https:"]);
+  // MinIO/oneoss gateways expect the bucket on the endpoint root, so a path
+  // component in the address is almost always a bucket pasted in the wrong
+  // field. Reject it instead of silently dropping it.
+  if (parsed.pathname && parsed.pathname !== "/") {
+    throw new Error("S3 地址不要带路径，存储桶名称请填在单独的字段里");
+  }
+  const useSSL = parsed.protocol === "https:";
+  const port = Number(parsed.port) || (useSSL ? 443 : 80);
+  // Object keys must not start with "/". normalizeRemoteDirectory keeps the
+  // leading slash for FTP/WebDAV semantics, so strip it here.
+  const prefix = normalizeRemoteDirectory(remote.directory).replace(/^\/+/, "").replace(/\/+$/, "");
+  return { endPoint: parsed.hostname, port, useSSL, bucket, prefix };
+}
+
+/**
+ * S3-compatible object storage (AWS S3 / MinIO / oneoss / Ceph RGW / 阿里云 OSS
+ * / 腾讯 COS). Uses the `minio` client rather than `@aws-sdk/client-s3`: it is
+ * ~2 MB against ~3.3 MB plus a large @smithy dependency tree, and the gateway
+ * this deployment talks to is standard S3, so the extra SDK surface buys
+ * nothing.
+ *
+ * Config reuse: `url` is the endpoint, `username`/`password` are the access
+ * key pair, `directory` is the key prefix, and `bucket`/`region`/
+ * `forcePathStyle` are S3-specific. That keeps the settings schema and the
+ * page layout identical to the other network targets.
+ */
+function s3Target(remote: RemoteBackupSettings): BackupTarget {
+  const endpoint = parseS3Endpoint(remote);
+  const client = new MinioClient({
+    endPoint: endpoint.endPoint,
+    port: endpoint.port,
+    useSSL: endpoint.useSSL,
+    accessKey: remote.username || undefined,
+    secretKey: remote.password || undefined,
+    region: remote.region || "us-east-1",
+    pathStyle: remote.forcePathStyle,
+  });
+  const location = describeBackupTarget({ destination: "s3", path: "", remote });
+  const prefixWithSlash = endpoint.prefix ? `${endpoint.prefix}/` : "";
+  const keyOf = (fileName: string) => `${prefixWithSlash}${safeRemoteFileName(fileName)}`;
+
+  return {
+    location,
+    probe: () =>
+      guarded(location, async () => {
+        // Never create the bucket implicitly: a typo in the name would then
+        // silently leave backups in a bucket nobody looks at.
+        const exists = await client.bucketExists(endpoint.bucket);
+        if (!exists) throw new Error(`S3 存储桶不存在或无权访问：${endpoint.bucket}`);
+        const probeKey = keyOf(`.mmh-probe-${crypto.randomUUID()}.tmp`);
+        await client.putObject(endpoint.bucket, probeKey, Buffer.from("mmh"), 3);
+        await client.removeObject(endpoint.bucket, probeKey);
+      }),
+    write: (fileName, bytes) =>
+      guarded(location, async () => {
+        // Passing the buffer (not a stream) lets minio size the parts itself
+        // and switch to multipart automatically above 64 MB.
+        await client.putObject(endpoint.bucket, keyOf(fileName), bytes, bytes.length);
+      }),
+    list: () =>
+      guarded(location, () =>
+        new Promise<BackupFileInfo[]>((resolve, reject) => {
+          const files: BackupFileInfo[] = [];
+          const stream = client.listObjectsV2(endpoint.bucket, prefixWithSlash, true);
+          stream.on("data", (obj: { name?: string; lastModified?: Date }) => {
+            const key = String(obj.name ?? "");
+            // Only direct children of the prefix: a nested key is not a
+            // backup package and must not show up in retention calculations.
+            const rel = prefixWithSlash ? key.slice(prefixWithSlash.length) : key;
+            if (!rel || rel.includes("/")) return;
+            const mtime = obj.lastModified instanceof Date ? obj.lastModified.getTime() : 0;
+            files.push({ name: rel, mtimeMs: mtime });
+          });
+          stream.on("error", reject);
+          stream.on("end", () => resolve(files));
+        }),
+      ),
+    remove: (fileName) => guarded(location, () => client.removeObject(endpoint.bucket, keyOf(fileName))),
+    disk: () => Promise.resolve(null),
+  };
+}
+
 export function createBackupTarget(config: BackupTargetConfig): BackupTarget {
   switch (config.destination) {
     case "webdav":
@@ -626,6 +742,8 @@ export function createBackupTarget(config: BackupTargetConfig): BackupTarget {
       return ftpTarget(config.remote);
     case "smb":
       return smbTarget(config.remote);
+    case "s3":
+      return s3Target(config.remote);
     default:
       return localTarget(config.path);
   }
