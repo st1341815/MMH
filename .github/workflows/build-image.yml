@@ -7,7 +7,8 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - '.github/**'
+      # 注意：不要在这里加 '.github/**'。workflow 自身变更被忽略后，
+      # 提交 workflow 文件永远不会触发第一次构建（自指陷阱）。
   workflow_dispatch:
 
 env:
