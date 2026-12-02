@@ -16,6 +16,8 @@ import {
   parseStatsCommand,
 } from "@/lib/ai/query-intent";
 import { normalizeAiApiMode } from "@/lib/ai/config";
+// [FORK] 本地 OCR：图片先转文字，再交给大模型补充识别
+import { ocrImageDataUrl, buildOcrPromptBlock } from "@/lib/ocr/client";
 import { buildResponsesRequestBody, extractResponsesText, type ChatContentPart } from "@/lib/ai/responses";
 import {
   AiTransportError,
@@ -1375,12 +1377,20 @@ export async function POST(req: Request) {
     }
   }
 
-  if (imageDataUrl && !(await isVisionCapableModel(modelName))) {
+  // [FORK] 图片进来先过一遍本地 OCR，两条路都需要它：视觉模型要靠它压住「凭常识补全金额」
+  // 的幻觉，纯文本模型则靠它把图变成能读的字。
+  // ocrResult 为 null 表示未配置服务 / 超时 / 服务异常，此时行为与改造前完全一致。
+  const ocrResult = imageDataUrl ? await ocrImageDataUrl(imageDataUrl) : null;
+  const visionCapable = imageDataUrl ? await isVisionCapableModel(modelName) : false;
+  // 有 OCR 兜底时不再因为「模型不支持视觉」而拒绝——图已经被转成文字了。
+  if (imageDataUrl && !ocrResult && !visionCapable) {
     return NextResponse.json(
-      { ok: false, code: "VISION_NOT_SUPPORTED", error: `当前模型 "${modelName}" 不支持图片识别，请切换到支持图片的模型（如 GPT-4o、Claude-3.5、Qwen-VL、GLM-4V 等），或将截图另存为文本后粘贴上传。注意：截图识别依赖模型自身的视觉能力，纯文本渠道（如 DeepSeek 官方接口）即使切换模型也无法识别图片。` },
+      { ok: false, code: "VISION_NOT_SUPPORTED", error: `当前模型 "${modelName}" 不支持图片识别，请切换到支持图片的模型（如 GPT-4o、Claude-3.5、Qwen-VL、GLM-4V 等），或将截图另存为文本后粘贴上传。注意：截图识别依赖模型自身的视觉能力，纯文本渠道（如 DeepSeek 官方接口）即使切换模型也无法识别图片。若已部署本地 OCR 服务，请检查 MMH_OCR_SERVICE_URL 是否可达——OCR 成功后即可解除此限制。` },
       { status: 422, headers: corsHeaders() },
     );
   }
+  // 只有「模型真的能看图」才附上原图；纯文本模型只吃 OCR 文本。
+  const attachImage = Boolean(imageDataUrl) && visionCapable;
 
   if (text && !imageDataUrl) {
     const successReminder = parseTransactionSuccessReminder(text, new Date());
@@ -1613,8 +1623,13 @@ export async function POST(req: Request) {
     const systemPrompt = fundContext
       ? buildFundSystemPrompt(fundContext, todayDateBusinessYmd(await getHouseholdTimeZone(householdId)))
       : SYSTEM_PROMPT;
+    // [FORK] OCR 文本作为「字面基准」注入；没有 OCR 时 ocrBlock 为空，提示词与改造前逐字一致。
+    const ocrBlock = ocrResult ? `\n${buildOcrPromptBlock(ocrResult)}\n` : "";
+    const imageAskTail = ocrResult
+      ? `${ocrBlock}请解析这张账单/交易表格截图（文字以上面的 OCR 结果为准，你负责补充列关系）。只输出JSON，不要其他文字。`
+      : "请解析这张账单/交易表格截图。只输出JSON，不要其他文字。";
     let llmBody: Record<string, unknown>;
-    if (imageDataUrl) {
+    if (attachImage) {
       llmBody = {
         model: modelName,
         messages: [
@@ -1622,9 +1637,22 @@ export async function POST(req: Request) {
           {
             role: "user",
             content: [
-              { type: "text", text: `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}请解析这张账单/交易表格截图。只输出JSON，不要其他文字。` },
+              { type: "text", text: `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}${imageAskTail}` },
               { type: "image_url", image_url: { url: imageDataUrl } },
             ],
+          },
+        ],
+        temperature: 0.1,
+      };
+    } else if (imageDataUrl && ocrResult) {
+      // 模型看不了图，但 OCR 已经把图变成文字了——走纯文本通道，不附原图。
+      llmBody = {
+        model: modelName,
+        messages: [
+          { role: "system", content: systemPrompt },
+          {
+            role: "user",
+            content: `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}${imageAskTail}`,
           },
         ],
         temperature: 0.1,
@@ -1649,18 +1677,20 @@ export async function POST(req: Request) {
       const key = (apiKey ?? "").trim();
       if (key) headers.Authorization = `Bearer ${key}`;
 
+      // [FORK] 图片分支的提示词改走 imageAskTail（含 OCR 文本）；纯文本分支保持上游原样。
+      // base64 与 images 只在 attachImage 时才带——纯文本模型不能收 images 字段。
       const msgText =
         imageDataUrl
-          ? `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}请解析这张账单/交易表格截图。只输出JSON，不要其他文字。`
+          ? `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}${imageAskTail}`
           : `当前日期：${formatYmd(nowForPrompt)}。\n${accountContext}\n${billHeaderCtx ? `账单头部预识别：${billHeaderCtx}\n` : ""}${txCtx ? `${txCtx}\n` : ""}只输出JSON，不要任何解释：\n${pre.cleaned || text || ""}`;
 
-      const base64 = imageDataUrl ? (imageDataUrl.split(",")[1] ?? "").trim() : "";
+      const base64 = attachImage && imageDataUrl ? (imageDataUrl.split(",")[1] ?? "").trim() : "";
       const ollamaBody: Record<string, unknown> = {
         model: modelName,
         stream: false,
         messages: [
           { role: "system", content: systemPrompt },
-          imageDataUrl ? { role: "user", content: msgText, images: base64 ? [base64] : [] } : { role: "user", content: msgText },
+          attachImage ? { role: "user", content: msgText, images: base64 ? [base64] : [] } : { role: "user", content: msgText },
         ],
       };
 
