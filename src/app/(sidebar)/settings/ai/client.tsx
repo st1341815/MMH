@@ -180,8 +180,13 @@ function ModelModal({
 }) {
   const { t } = useI18n();
   const [step, setStep] = useState<"config" | "models">("config");
-  const [channelName, setChannelName] = useState(initial?.name ?? "");
-  const [channelType, setChannelType] = useState(initial?.channelType ?? initial?.channelId ?? "openai");
+  // [FORK] 这个输入框的 label 是「渠道名」，初始值原先取的是 initial.name（模型名），
+  // 结果编辑已有模型时一保存就把渠道名改成了模型名——同一渠道下多个模型会被轮流改名。
+  // 已有渠道时取真实渠道名，新建时才退回模型名。
+  const [channelName, setChannelName] = useState(initial?.channelName || initial?.name || "");
+  // [FORK] 原写法 `initial?.channelType ?? initial?.channelId ?? "openai"` 把渠道 id 当
+  // channelType 的兜底值，一旦 channelType 缺失就会把 UUID 存成渠道类型。
+  const [channelType, setChannelType] = useState(initial?.channelType ?? "openai");
   const [urlParts, setUrlParts] = useState<ParsedUrl>(parseBaseUrl(initial?.baseUrl));
   const [apiKey, setApiKey] = useState(initial?.apiKey ?? "");
   const [fetching, setFetching] = useState(false);
@@ -308,6 +313,12 @@ function ModelModal({
               </div>
               {error && <div className="text-xs text-red-600">{error}</div>}
               <div className="flex justify-end gap-2">
+                {/* [FORK] 拉不到模型列表也得能继续往下走：不少渠道没有可用的 /models
+                    接口，或鉴权方式与 OpenAI 不一致，硬拦在第一步会让人误以为渠道填错了。 */}
+                <button className="h-9 px-3 rounded-md border border-slate-200 bg-white text-sm text-slate-600 hover:bg-slate-50"
+                  onClick={() => { setError(""); setModelList([]); setSelectedModel(""); setStep("models"); }}>
+                  手动填写模型
+                </button>
                 <button className="h-9 px-4 rounded-md bg-blue-600 text-white text-sm hover:bg-blue-700 disabled:opacity-50"
                   onClick={handleFetch} disabled={fetching}>
                   {fetching ? t("settings.ai.client.fetching") : t("settings.ai.client.fetchModels")}
@@ -327,12 +338,17 @@ function ModelModal({
                   </select>
                 </div>
               )}
-              <select className="h-9 w-full rounded-md border border-slate-200 bg-white px-3 text-sm outline-none"
-                value={selectedModel} onChange={e => setSelectedModel(e.target.value)}>
+              {/* [FORK] 从下拉改成可输入：不少渠道的 /models 接口不可用、或只返回
+                  一部分模型（vLLM / 聚合中转站常见），只能从列表里挑会让人彻底卡死。
+                  手输的模型名同样能走「测试连接」和保存。 */}
+              <input className="h-9 w-full rounded-md border border-slate-200 bg-white px-3 text-sm outline-none"
+                list="mmh-ai-model-options" autoComplete="off"
+                value={selectedModel} onChange={e => setSelectedModel(e.target.value)} />
+              <datalist id="mmh-ai-model-options">
                 {modelList.map(m => (
-                  <option key={m.id} value={m.id}>{m.id}{m.supportsVision ? t("settings.ai.client.visionSuffix") : ""}</option>
+                  <option key={m.id} value={m.id}>{m.supportsVision ? t("settings.ai.client.visionSuffix") : ""}</option>
                 ))}
-              </select>
+              </datalist>
               {modelList.length <= 20 && (
                 <div className="max-h-40 overflow-auto">
                   {modelList.map(m => (
@@ -423,6 +439,11 @@ export default function AISettingsClient({
       return Promise.resolve(null);
     }
     const idx = models.findIndex(m => m.id === entry.id);
+    const prevModels = models; // [FORK] 保存失败时按这份快照回滚
+    // [FORK] 「新建模型」还是「更新模型」必须按模型本身是否已存在判断。
+    // 原先用 channelId 是否有值来判断，导致「往已有渠道加模型」只能传空 channelId
+    // 来骗出新建分支，代价是凭空造出一个重名渠道。
+    const isExistingModel = idx >= 0;
     let next: ModelEntry[];
     if (idx >= 0) {
       next = [...models]; next[idx] = entry;
@@ -433,7 +454,7 @@ export default function AISettingsClient({
     setShowModal(false);
     setEditingModel(null);
 
-    return syncToServer(entry)
+    return syncToServer(entry, { isExistingModel })
       .then(({ channelId, modelId }) => {
         const savedEntry = {
           ...entry,
@@ -443,36 +464,57 @@ export default function AISettingsClient({
         setModels(prev => prev.map(item => (item.id === entry.id ? savedEntry : item)));
         return savedEntry;
       })
-      .catch(() => {
-        alert(t("settings.ai.client.syncFailed"));
+      .catch((error) => {
+        // [FORK] 原先只弹一句「同步失败」，真实原因被吞掉，用户反复重试也改不对。
+        // 现在透传后端的具体错误，并撤掉乐观插入的那条，避免列表里留幽灵模型。
+        setModels(prevModels);
+        alert(error instanceof Error && error.message ? error.message : t("settings.ai.client.syncFailed"));
         return null;
       });
   }
 
-  async function syncToServer(entry: ModelEntry): Promise<{ channelId: string; modelId: string }> {
+  async function syncToServer(entry: ModelEntry, opts: { isExistingModel: boolean }): Promise<{ channelId: string; modelId: string }> {
     const headers = { "Content-Type": "application/json" };
-    const channelResponse = await fetch("/api/v1/settings/ai-config", {
-      method: entry.channelId ? "PUT" : "POST",
-      headers,
-      body: JSON.stringify({
-        ...(entry.channelId ? { channelId: entry.channelId } : {}),
-        name: entry.channelName || entry.name,
-        channelType: entry.channelType || "custom",
-        baseUrl: entry.baseUrl,
-        apiKey: entry.apiKey,
-      }),
-    });
-    const channelData = await channelResponse.json().catch(() => null) as any;
-    if (!channelResponse.ok || !channelData?.ok) {
-      throw new Error(channelData?.error ?? t("settings.ai.client.syncFailed"));
+    const isNewChannel = !entry.channelId;
+    // [FORK] 渠道已存在时（典型场景：往已有渠道里再加一个模型），这一步只做「必要时更新」，
+    // 不能把渠道字段整体回写一遍，否则会出三种事故：
+    //   1. apiKey 留空 → 被加密成空串，直接废掉这个渠道的 key；
+    //   2. channelName 为空 → fallback 到模型名，渠道被改名；
+    //   3. baseUrl 为空 → 后端匹配不到「更新渠道」分支，只能报「未知操作」。
+    const channelPatch: Record<string, unknown> = {
+      ...(isNewChannel ? {} : { channelId: entry.channelId }),
+      baseUrl: entry.baseUrl,
+    };
+    if (isNewChannel) {
+      channelPatch.name = entry.channelName || entry.name;
+      channelPatch.channelType = entry.channelType || "custom";
+      channelPatch.apiKey = entry.apiKey ?? "";
+    } else {
+      if (entry.channelName) channelPatch.name = entry.channelName;
+      if (entry.channelType) channelPatch.channelType = entry.channelType;
+      if (entry.apiKey) channelPatch.apiKey = entry.apiKey;
     }
-    const channelId = entry.channelId || channelData.channel?.id;
-    if (!channelId) throw new Error(t("settings.ai.client.syncFailed"));
+
+    // baseUrl 为空且渠道已存在时无法安全更新渠道，直接沿用原渠道 id。
+    let channelId = entry.channelId || "";
+    if (isNewChannel || entry.baseUrl) {
+      const channelResponse = await fetch("/api/v1/settings/ai-config", {
+        method: isNewChannel ? "POST" : "PUT",
+        headers,
+        body: JSON.stringify(channelPatch),
+      });
+      const channelData = await channelResponse.json().catch(() => null) as any;
+      if (!channelResponse.ok || !channelData?.ok) {
+        throw new Error(`渠道保存失败：${channelData?.error ?? `HTTP ${channelResponse.status}`}`);
+      }
+      channelId = channelId || channelData.channel?.id || "";
+    }
+    if (!channelId) throw new Error("渠道保存后没有返回 id，请刷新页面后重试");
 
     const modelResponse = await fetch("/api/v1/settings/ai-config", {
       method: "PUT",
       headers,
-      body: JSON.stringify(entry.channelId ? {
+      body: JSON.stringify(opts.isExistingModel ? {
         updateModelId: entry.id,
         model: entry.model,
         name: entry.name,
@@ -488,7 +530,14 @@ export default function AISettingsClient({
     });
     const modelData = await modelResponse.json().catch(() => null) as any;
     if (!modelResponse.ok || !modelData?.ok) {
-      throw new Error(modelData?.error ?? t("settings.ai.client.syncFailed"));
+      // [FORK] 模型没建成，就删掉这次刚创建的渠道——否则每失败一次留一个 0 模型的
+      // 空壳渠道，用户越试越乱（NAS 上已经这样积了两个）。
+      if (isNewChannel) {
+        void fetch(`/api/v1/settings/ai-config?id=${encodeURIComponent(channelId)}`, {
+          method: "DELETE",
+        }).catch(() => undefined);
+      }
+      throw new Error(`模型添加失败：${modelData?.error ?? `HTTP ${modelResponse.status}`}`);
     }
     dispatchAiConfigChanged();
     return { channelId, modelId: modelData.model?.id || entry.id };
@@ -594,7 +643,10 @@ export default function AISettingsClient({
     const entry = {
       id: genId(),
       name: quickSelected,
-      channelId: "",
+      // [FORK] quickAdd 是从已有渠道派生出来的，必须沿用它的 channelId。
+      // 原先这里写死 ""，等于每次「快速添加」都会 POST 出一个同名新渠道，
+      // NAS 上重复渠道就是这么来的。
+      channelId: quickAdd.channelId ?? "",
       channelType: quickAdd.channelType,
       channelName: quickAdd.channelName || quickAdd.name,
       baseUrl: quickAdd.baseUrl,

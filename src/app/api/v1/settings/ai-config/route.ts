@@ -45,12 +45,23 @@ export async function GET() {
   return NextResponse.json({ ok: true, channels: decoded, activeModelId: activeModel?.id ?? null });
 }
 
+// [FORK] 放宽上限并让错误可操作。
+// 原先 apiKey 只允许 200 字符、baseUrl 300，中转站/聚合平台的长 token 与带路径的
+// 地址会被判成「缺少必填字段」，用户完全看不出是长度问题。
 const ChannelSchema = z.object({
   name: z.string().min(1).max(80),
   channelType: z.string().min(1).max(20).optional(),
-  baseUrl: z.string().min(4).max(300),
-  apiKey: z.string().max(200).optional(),
+  baseUrl: z.string().min(4).max(500),
+  apiKey: z.string().max(4000).optional(),
 });
+
+/** 把 zod 的第一条错误翻成「字段：原因」，前端 alert 里才看得出改哪个字段。 */
+function zodIssueText(error: z.ZodError): string {
+  const first = error.issues[0];
+  if (!first) return "参数不合法";
+  const path = first.path.join(".");
+  return path ? `${path}（${first.message}）` : first.message;
+}
 
 export async function POST(req: Request) {
   const auth = await requireAdmin();
@@ -59,17 +70,28 @@ export async function POST(req: Request) {
   const body = (await req.json().catch(() => null)) as unknown;
   const parse = ChannelSchema.safeParse(body);
   if (!parse.success) {
-    return NextResponse.json({ ok: false, code: "MISSING_REQUIRED_FIELDS", error: "缺少必填字段" }, { status: 400 });
+    return NextResponse.json(
+      { ok: false, code: "INVALID_CHANNEL", error: `渠道参数不合法 — ${zodIssueText(parse.error)}` },
+      { status: 400 },
+    );
   }
   const masterKey = await getOrCreateMasterKey();
   const encryptedApiKey = parse.data.apiKey && !isEncrypted(parse.data.apiKey)
     ? encrypt(parse.data.apiKey, masterKey)
     : parse.data.apiKey;
-  const created = await prisma.aiChannel.create({
-    data: { name: parse.data.name, channelType: parse.data.channelType ?? "custom", baseUrl: parse.data.baseUrl, apiKey: encryptedApiKey } as any,
-    include: { AiModel: true },
-  });
-  return NextResponse.json({ ok: true, channel: created });
+  try {
+    const created = await prisma.aiChannel.create({
+      data: { name: parse.data.name, channelType: parse.data.channelType ?? "custom", baseUrl: parse.data.baseUrl, apiKey: encryptedApiKey } as any,
+      include: { AiModel: true },
+    });
+    return NextResponse.json({ ok: true, channel: created });
+  } catch (error) {
+    // [FORK] 别让 Prisma 异常变成裸 500：前端要把这句话原样弹给用户。
+    return NextResponse.json(
+      { ok: false, code: "CHANNEL_CREATE_FAILED", error: `创建渠道失败：${error instanceof Error ? error.message : String(error)}` },
+      { status: 500 },
+    );
+  }
 }
 
 export async function DELETE(req: Request) {
@@ -87,10 +109,12 @@ export async function DELETE(req: Request) {
   return NextResponse.json({ ok: true });
 }
 
+// [FORK] model 名放宽到 200（聚合平台的模型名可能很长）；channelId 必须非空——
+// 原先 z.string() 允许空串，会一路走到外键约束才失败，报错完全看不出原因。
 const ModelSchema = z.object({
-  model: z.string().min(1).max(80),
-  name: z.string().max(80).optional(),
-  channelId: z.string(),
+  model: z.string().min(1).max(200),
+  name: z.string().max(200).optional(),
+  channelId: z.string().min(1),
   vision: z.boolean().optional(),
   apiMode: z.enum(["chat", "responses"]).optional(),
 });
@@ -129,11 +153,35 @@ export async function PUT(req: Request) {
   // Add model
   if (body && "model" in body && "channelId" in body) {
     const parse = ModelSchema.safeParse(body);
-    if (!parse.success) return NextResponse.json({ ok: false, code: "MISSING_REQUIRED_FIELDS", error: "缺少必填字段" }, { status: 400 });
-    const created = await prisma.aiModel.create({
-      data: { model: parse.data.model, name: parse.data.name, channelId: parse.data.channelId, vision: parse.data.vision ?? false, apiMode: normalizeAiApiMode(parse.data.apiMode) },
+    if (!parse.success) {
+      return NextResponse.json(
+        { ok: false, code: "INVALID_MODEL", error: `模型参数不合法 — ${zodIssueText(parse.error)}` },
+        { status: 400 },
+      );
+    }
+    // [FORK] 先单独确认渠道存在：否则外键错误会伪装成 500「添加失败」，
+    // 用户以为是自己填的模型名有问题。
+    const channelExists = await prisma.aiChannel.findUnique({
+      where: { id: parse.data.channelId },
+      select: { id: true },
     });
-    return NextResponse.json({ ok: true, model: created });
+    if (!channelExists) {
+      return NextResponse.json(
+        { ok: false, code: "CHANNEL_NOT_FOUND", error: "渠道不存在或已被删除，请重新选择渠道" },
+        { status: 404 },
+      );
+    }
+    try {
+      const created = await prisma.aiModel.create({
+        data: { model: parse.data.model, name: parse.data.name, channelId: parse.data.channelId, vision: parse.data.vision ?? false, apiMode: normalizeAiApiMode(parse.data.apiMode) },
+      });
+      return NextResponse.json({ ok: true, model: created });
+    } catch (error) {
+      return NextResponse.json(
+        { ok: false, code: "MODEL_CREATE_FAILED", error: `添加模型失败：${error instanceof Error ? error.message : String(error)}` },
+        { status: 500 },
+      );
+    }
   }
 
   // Update model (updateModelId + model + name + vision + apiMode)
