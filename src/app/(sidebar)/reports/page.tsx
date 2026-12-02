@@ -9,6 +9,11 @@ import { InvestmentProfitPeriodPicker } from "@/components/InvestmentProfitPerio
 import { MissingFundNavPrompt } from "@/components/MissingFundNavPrompt";
 import { MissingStockPricePrompt } from "@/components/MissingStockPricePrompt";
 import { IncomeExpenseReportClient } from "@/components/IncomeExpenseReportClient";
+import { ExpenseBreakdownChart } from "@/components/ExpenseBreakdownChart";
+import {
+  isEmptyExpenseBreakdown,
+  loadExpenseBreakdownReport,
+} from "@/lib/server/expense-breakdown-report";
 import { buildCategorySmartSelectOptions } from "@/components/categorySmartSelect";
 import { ReportTransactionEditHost } from "@/components/ReportTransactionEditHost";
 import { ReportSelector } from "@/components/ReportSelector";
@@ -31,6 +36,7 @@ import { isDepositAccount, isPureInvestmentAccount } from "@/lib/account-kind-ut
 import { prisma } from "@/lib/db/prisma";
 import { loadHouseholdAvailableYears } from "@/lib/server/available-years";
 import { formatDateUtc, businessTodayUtcStart } from "@/lib/date-utils";
+import { formatMoney } from "@/lib/format";
 import { getRequestTimeZone } from "@/lib/server/business-time-zone";
 import type { ColorScheme } from "@/lib/client/colors";
 import {
@@ -87,7 +93,13 @@ function rowCsv(section: "income" | "expense", row: IncomeExpenseReportRow, t: (
   ];
 }
 
-type ReportType = "income-expense" | "investment-profit" | "stock-holdings" | "fund-holdings";
+// [FORK] 加了 "expense-breakdown"：费用明细图表（每月 × 一级支出分类）。
+type ReportType =
+  | "income-expense"
+  | "expense-breakdown"
+  | "investment-profit"
+  | "stock-holdings"
+  | "fund-holdings";
 
 function reportMenuItems(
   currentType: ReportType,
@@ -99,6 +111,7 @@ function reportMenuItems(
 ): ReportItem[] {
   return [
     { value: "income-expense", label: t("reports.menu.incomeExpense"), href: "/reports" },
+    { value: "expense-breakdown", label: t("reports.menu.expenseBreakdown"), href: "/reports?report=expense-breakdown" },
     { value: "investment-profit", label: t("reports.menu.investmentProfit"), href: investmentHref },
     { value: "stock-holdings", label: t("reports.menu.stockHoldings"), href: stockHref },
     { value: "fund-holdings", label: t("reports.menu.fundHoldings"), href: fundHref },
@@ -171,7 +184,10 @@ export default async function ReportsPage({
   const language = await getServerDisplayLanguage();
   const now = businessTodayUtcStart(await getRequestTimeZone());
   const reportType: ReportType =
-    params.report === "investment-profit" || params.report === "stock-holdings" || params.report === "fund-holdings"
+    params.report === "investment-profit" ||
+    params.report === "stock-holdings" ||
+    params.report === "fund-holdings" ||
+    params.report === "expense-breakdown"
       ? params.report
       : "income-expense";
   const profitPeriod: InvestmentProfitPeriod =
@@ -1030,6 +1046,225 @@ export default async function ReportsPage({
     requestedStart = new Date(Date.UTC(rangeStartYear, 0, 1));
     requestedEnd = new Date(Date.UTC(rangeEndYear, 11, 31));
   }
+  // [FORK] 费用明细图表：期间 × 一级支出分类。
+  // 和数据报表共用同一套筛选条（起止月份 / 账户范围 / 导出），口径也共用
+  // getIncomeExpenseReport —— 两张表来回切换不会出现两个不一样的数。
+  if (reportType === "expense-breakdown") {
+    // 用归一化后的 requestedStart/End 而不是 requestedStartMonth/EndMonth：
+    // 上游切到「年」视图时（groupBy=year）会把范围改写成整年，月份变量停在
+    // 自己上次的值，两边会打架。requested* 已经是「月视图=月初~月末 / 年视图
+    // =当年 01-01~12-31」的最终范围，直接拿来用最省心。
+    const breakdownStart = formatDateUtc(requestedStart);
+    const breakdownEnd = formatDateUtc(requestedEnd);
+    const breakdown = await loadExpenseBreakdownReport(ctx, {
+      start: breakdownStart,
+      end: breakdownEnd,
+      accountIds: scopedIncomeAccountIds,
+    });
+    const breakdownEmpty = isEmptyExpenseBreakdown(breakdown);
+    const monthTotals = breakdown.months.map((_, index) =>
+      breakdown.series.reduce((sum, item) => sum + (item.values[index] ?? 0), 0),
+    );
+    let peakMonthIndex = 0;
+    monthTotals.forEach((value, index) => {
+      if (value > monthTotals[peakMonthIndex]) peakMonthIndex = index;
+    });
+    const peakMonthLabel = breakdown.months[peakMonthIndex] ?? "-";
+    const monthlyAverage = breakdown.months.length > 0 ? breakdown.grandTotal / breakdown.months.length : 0;
+    const businessSeriesCount = breakdown.series.filter(
+      (item) => !item.key.startsWith("__"),
+    ).length;
+    const breakdownExportHref = breakdownEmpty
+      ? undefined
+      : buildCsvDataUri([
+          [
+            t("reports.expenseBreakdown.category"),
+            ...breakdown.months,
+            t("reports.expenseBreakdown.rowTotal"),
+          ],
+          ...breakdown.series.map((item) => [
+            item.name,
+            ...item.values.map((value) => value.toFixed(2)),
+            item.total.toFixed(2),
+          ]),
+          [
+            t("reports.expenseBreakdown.grandTotal"),
+            ...monthTotals.map((value) => value.toFixed(2)),
+            breakdown.grandTotal.toFixed(2),
+          ],
+        ]);
+    const breakdownExportFilename = `${t("reports.filename.expenseBreakdown")}-${breakdown.start}-${breakdown.end}.csv`;
+
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        <header className="page-header">
+          <div className="flex h-12 items-center justify-between px-4">
+            <div className="text-sm page-title">{t("reports.page.title")}</div>
+            <div className="flex items-center gap-2">
+              <ReportSelector
+                currentType="expense-breakdown"
+                items={reportMenuItems(
+                  "expense-breakdown",
+                  buildReportHref("investment-profit", "day", currentYear, currentMonth),
+                  buildReportHref("stock-holdings"),
+                  buildReportHref("fund-holdings"),
+                  buildStatisticsHref(currentYear),
+                  t,
+                )}
+              />
+            </div>
+          </div>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-hidden p-4 md:p-5">
+          <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto">
+            <StatisticsFilterPanel
+              allAccounts={incomeFilterAccounts}
+              allInstitutions={incomeFilterInstitutions}
+              allUsers={incomeFilterUsers}
+              year={currentYear}
+              reportPath="/reports"
+              accountParam="accountId"
+              start={breakdown.start}
+              end={breakdown.end}
+              availableYears={availableYears}
+              exportHref={breakdownExportHref}
+              exportFilename={breakdownExportFilename}
+              baseParams={{ report: "expense-breakdown" }}
+              periodParam="groupBy"
+            />
+
+            {breakdown.missingFxCurrencies.length > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                {t("reports.expenseBreakdown.missingFx", {
+                  currencies: breakdown.missingFxCurrencies.join(", "),
+                  base: breakdown.baseCurrency,
+                })}
+              </div>
+            )}
+
+            <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-xs text-slate-500">{t("reports.expenseBreakdown.metricTotal")}</div>
+                <div className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-slate-800">
+                  {formatMoney(breakdown.grandTotal)}
+                </div>
+                <div className="mt-0.5 whitespace-nowrap text-[11px] text-slate-400">{breakdown.baseCurrency}</div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-xs text-slate-500">{t("reports.expenseBreakdown.metricCategories")}</div>
+                <div className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-slate-800">
+                  {businessSeriesCount}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  {breakdown.mergedCategoryCount > 0
+                    ? t("reports.expenseBreakdown.metricMerged", { count: breakdown.mergedCategoryCount })
+                    : t("reports.expenseBreakdown.metricNoMerged")}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-xs text-slate-500">{t("reports.expenseBreakdown.metricMonthlyAvg")}</div>
+                <div className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-slate-800">
+                  {formatMoney(monthlyAverage)}
+                </div>
+                <div className="mt-0.5 whitespace-nowrap text-[11px] text-slate-400">
+                  {t("reports.expenseBreakdown.metricMonths", { count: breakdown.months.length })}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="text-xs text-slate-500">{t("reports.expenseBreakdown.metricPeak")}</div>
+                <div className="mt-1 whitespace-nowrap text-lg font-semibold tabular-nums text-slate-800">
+                  {breakdownEmpty ? "-" : formatMoney(monthTotals[peakMonthIndex] ?? 0)}
+                </div>
+                <div className="mt-0.5 whitespace-nowrap text-[11px] text-slate-400">{peakMonthLabel}</div>
+              </div>
+            </section>
+
+            <section className="rounded-xl border border-slate-200 bg-white p-4">
+              <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-sm font-medium text-slate-700">{t("reports.expenseBreakdown.chartTitle")}</h2>
+                <span className="whitespace-nowrap text-xs text-slate-400">
+                  {t("reports.expenseBreakdown.chartScope", { count: businessSeriesCount })}
+                </span>
+              </div>
+              {breakdownEmpty ? (
+                <div className="flex h-[220px] items-center justify-center text-sm text-slate-400">
+                  {t("reports.expenseBreakdown.empty")}
+                </div>
+              ) : (
+                <ExpenseBreakdownChart months={breakdown.months} series={breakdown.series} height={340} />
+              )}
+              <p className="mt-2 text-xs text-slate-400">{t("reports.expenseBreakdown.chartHintText")}</p>
+            </section>
+
+            {!breakdownEmpty && (
+              <section className="rounded-xl border border-slate-200 bg-white p-4">
+                <h2 className="mb-2 text-sm font-medium text-slate-700">{t("reports.expenseBreakdown.tableTitle")}</h2>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[640px] border-collapse text-xs">
+                    <thead>
+                      <tr className="text-slate-500">
+                        <th className="sticky left-0 z-10 whitespace-nowrap bg-white px-2 py-1.5 text-left font-medium">
+                          {t("reports.expenseBreakdown.category")}
+                        </th>
+                        {breakdown.months.map((month) => (
+                          <th key={month} className="whitespace-nowrap px-2 py-1.5 text-right font-medium tabular-nums">
+                            {month.slice(2)}
+                          </th>
+                        ))}
+                        <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">
+                          {t("reports.expenseBreakdown.rowTotal")}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {breakdown.series.map((item) => (
+                        <tr key={item.key} className="border-t border-slate-100">
+                          <td className="sticky left-0 z-10 max-w-[220px] truncate whitespace-nowrap bg-white px-2 py-1.5 text-slate-700">
+                            {item.name}
+                          </td>
+                          {item.values.map((value, index) => (
+                            <td
+                              key={`${item.key}-${breakdown.months[index]}`}
+                              className={`whitespace-nowrap px-2 py-1.5 text-right tabular-nums ${
+                                value === 0 ? "text-slate-300" : "text-slate-700"
+                              }`}
+                            >
+                              {value === 0 ? "-" : formatMoney(value)}
+                            </td>
+                          ))}
+                          <td className="whitespace-nowrap px-2 py-1.5 text-right font-medium tabular-nums text-slate-800">
+                            {formatMoney(item.total)}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="border-t-2 border-slate-200 bg-slate-50/60">
+                        <td className="sticky left-0 z-10 whitespace-nowrap bg-slate-50 px-2 py-1.5 font-medium text-slate-700">
+                          {t("reports.expenseBreakdown.grandTotal")}
+                        </td>
+                        {monthTotals.map((value, index) => (
+                          <td
+                            key={`total-${breakdown.months[index]}`}
+                            className="whitespace-nowrap px-2 py-1.5 text-right font-medium tabular-nums text-slate-800"
+                          >
+                            {value === 0 ? "-" : formatMoney(value)}
+                          </td>
+                        ))}
+                        <td className="whitespace-nowrap px-2 py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                          {formatMoney(breakdown.grandTotal)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const report = await getIncomeExpenseReport(ctx, {
     start: formatDateUtc(requestedStart),
     end: formatDateUtc(requestedEnd),
