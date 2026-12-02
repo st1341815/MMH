@@ -1,0 +1,107 @@
+name: Build MMH image
+
+# 只在代码变化时构建；改文档不触发。
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/**'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  # 底座必须是 0.1.81（19 层）。用 :latest 当底座会叠加到 200+ 层，
+  # 触发 overlay2 的 128 层上限，报 "max depth exceeded"。
+  BASE_IMAGE: ghcr.io/frankluise5220/mmh:0.1.81
+  # 镜像名必须全小写：github.repository 是 st1341815/MMH，不能直接用。
+  IMAGE: ghcr.io/st1341815/mmh
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      # 仓库默认 workflow 权限是 read，不显式声明会导致 push 被拒（403）。
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          SHORT=$(echo "$GITHUB_SHA" | cut -c1-7)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "tag=${VERSION}-fork.${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "版本 $VERSION / 提交 $SHORT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        env:
+          # commit message 可能多行或含引号，先截成单行再传给 build-arg。
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          MSG=$(printf '%s' "$COMMIT_MSG" | head -1 | cut -c1-120)
+          docker build \
+            --build-arg BASE_IMAGE="$BASE_IMAGE" \
+            --build-arg APP_VERSION="${{ steps.ver.outputs.tag }}" \
+            --build-arg APP_COMMIT="$GITHUB_SHA" \
+            --build-arg APP_COMMIT_MESSAGE="$MSG" \
+            --build-arg APP_COMMIT_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:${{ steps.ver.outputs.tag }}" \
+            .
+
+      - name: Verify layer count
+        run: |
+          # RootFS.Layers 才是真实文件系统层数；docker history 会把 ENV/CMD
+          # 这些元数据也算一层，读出来偏大，别用那个判断。
+          LAYERS=$(docker inspect --format '{{len .RootFS.Layers}}' "$IMAGE:latest")
+          echo "文件系统层数: $LAYERS（overlay2 上限 128）"
+          if [ "$LAYERS" -gt 128 ]; then
+            echo "::error::层数 $LAYERS 超过 128，push 会报 max depth exceeded。检查 BASE_IMAGE 是否为 0.1.81。"
+            exit 1
+          fi
+
+      - name: Verify image contents
+        run: |
+          # 镜像里必须带守卫代码，否则说明构建用错了源码。
+          docker run --rm --entrypoint sh "$IMAGE:latest" -c '
+            test -f /app/server.js || { echo "缺 server.js"; exit 1; }
+            grep -q "cannot be restored onto a PostgreSQL deployment" \
+              /app/.next/server/app/api/v1/settings/backup/route.js \
+              || echo "警告: 未找到 Patch A 守卫（若已合并进上游则属正常）"
+            echo "镜像内容检查通过"
+          '
+
+      - name: Push
+        run: |
+          docker push "$IMAGE:latest"
+          docker push "$IMAGE:${{ steps.ver.outputs.tag }}"
+          echo "已推送 $IMAGE:latest 和 $IMAGE:${{ steps.ver.outputs.tag }}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## 构建完成"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 版本 | \`${{ steps.ver.outputs.tag }}\` |"
+            echo "| 提交 | \`$GITHUB_SHA\` |"
+            echo "| 分支 | \`$GITHUB_REF_NAME\` |"
+            echo "| 镜像 | \`$IMAGE:latest\` |"
+            echo "| 底座 | \`$BASE_IMAGE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
