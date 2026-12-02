@@ -6,7 +6,7 @@
  * 列出自动备份目录里的每个包：类型、大小、加密与否、属于哪本账簿，
  * 以及最关键的——能不能恢复到当前这套部署。
  *
- * 纯只读。入口：/settings/backup-inspect（未接入设置首页导航，避免改动上游 catalog）。
+ * 纯只读。入口：设置 → 系统与维护 → 备份包体检（catalog id: backup-inspect）。
  */
 import { useEffect, useMemo, useState } from "react";
 
