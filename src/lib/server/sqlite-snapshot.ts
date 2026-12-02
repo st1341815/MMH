@@ -72,6 +72,17 @@ export async function restoreSqliteSnapshotBuffer(
   bytes: Buffer,
   onProgress?: (progress: RestoreSqliteSnapshotProgress) => void,
 ): Promise<{ transactionCount: number }> {
+  // 这个函数只会替换磁盘上的 SQLite 文件。DATABASE_URL 指向 PostgreSQL 时
+  // sqliteDatabasePath() 返回的是连接串，下面 path.dirname() 会把它切成
+  // "postgresql:/user:pw@host:5432"，mkdir 直接 EACCES 或建出垃圾目录。
+  // 调用方应当先用 isSqliteFileDatabase() 判断；这里兜底，让错误指向真正的原因。
+  if (!isSqliteFileDatabase()) {
+    throw new Error(
+      "restoreSqliteSnapshotBuffer() requires a SQLite file database (DATABASE_URL=file:...); "
+        + "the current DATABASE_URL points at PostgreSQL.",
+    );
+  }
+
   const livePath = sqliteDatabasePath();
   const liveDir = path.dirname(livePath);
   fs.mkdirSync(liveDir, { recursive: true });

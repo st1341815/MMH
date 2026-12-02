@@ -151,6 +151,21 @@ async function runRestoreTask(
     const replacesAccounts = scopeObject.backupScope !== "household";
 
     if (packageType === "encrypted-sqlite-backup" || packageType === "sqlite-backup") {
+      // 整库快照的恢复方式是「替换磁盘上的 SQLite 文件」：restoreSqliteSnapshotBuffer()
+      // 会对 sqliteDatabasePath() 做 path.dirname() + mkdirSync()。PostgreSQL 部署下
+      // DATABASE_URL 是 postgresql:// 连接串而不是文件路径，于是它去
+      // mkdir("postgresql:/user:pw@host:5432")，报 EACCES 或在应用目录下留下垃圾目录树 ——
+      // 用户看到的是一句和备份毫无关系的错误。
+      //
+      // 导出侧（handleExport 的 `if (isSqliteFileDatabase() && snapshotCoversEverything)`）
+      // 早就有这个守卫，恢复侧漏了。补上，并把「该怎么办」写进错误里。
+      if (!isSqliteFileDatabase()) {
+        throw new Error(
+          "This backup is a whole-database SQLite snapshot and cannot be restored onto a PostgreSQL deployment. "
+            + "Restore a per-household backup (.mmh-backup) instead, or load the snapshot into PostgreSQL with pg_restore.",
+        );
+      }
+
       updateRestoreTask(task, {
         progress: restoreProgress({
           stage: "preparing",
