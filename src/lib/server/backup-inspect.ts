@@ -25,7 +25,7 @@ import { isSqliteFileDatabase } from "@/lib/server/sqlite-snapshot";
 
 /** 超过这个大小的包只报文件信息。解析要整包进内存，几百 MB 的包会拖垮进程。 */
 export const MAX_INSPECT_BYTES = 64 * 1024 * 1024;
-const BACKUP_FILE_RE = /\.(mmh-backup|mmhbackup)$/i;
+export const BACKUP_FILE_RE = /\.(mmh-backup|mmhbackup)$/i;
 
 export type BackupInspection = {
   name: string;
@@ -263,6 +263,54 @@ export async function inspectTarget(
   };
 }
 
+/** 体检 / 导出 / 删除 / 恢复共用的来源标识：跟界面上那两张卡片一一对应。 */
+export type BackupSourceKind = "local" | "remote";
+
+export type BackupSourceResolution =
+  | { ok: true; target: BackupTarget; destination: BackupDestination }
+  | { ok: false; code: "NO_REMOTE_TARGET"; error: string };
+
+/**
+ * `source` → 真正的存储目标。
+ *
+ * 这里必须是**唯一**的路径解析处：体检扫出来的文件名，稍后要能拿回来做
+ * 导出 / 删除 / 恢复。如果体检用默认目录、恢复用配置目录，用户就会对着
+ * 一个刚看到的包点恢复，然后收到「文件不存在」。
+ */
+export async function resolveBackupSource(kind: BackupSourceKind): Promise<BackupSourceResolution> {
+  const config = await loadAutoBackupConfig();
+  if (kind === "local") {
+    // 配置指向本地时，本地来源就是配置里的路径（可能是自定义目录）；
+    // 配置指向远程时，本地来源退回默认目录，用来显示早期遗留的包。
+    const localPath = config.destination === "local" ? config.path : "";
+    return {
+      ok: true,
+      destination: "local",
+      target: createBackupTarget({
+        destination: "local",
+        path: localPath || defaultAutoBackupDir(),
+        remote: DEFAULT_REMOTE_BACKUP_SETTINGS,
+      }),
+    };
+  }
+  if (config.destination === "local") {
+    return {
+      ok: false,
+      code: "NO_REMOTE_TARGET",
+      error: "自动备份目标设成了本地目录，没有远程位置可操作。",
+    };
+  }
+  return {
+    ok: true,
+    destination: config.destination,
+    target: createBackupTarget({
+      destination: config.destination,
+      path: config.path,
+      remote: config.remote,
+    }),
+  };
+}
+
 /**
  * 扫描范围：
  *   - `all`（默认）：本地 + 当前配置的远程目标
@@ -275,31 +323,22 @@ export async function inspectBackupSources(
   scope: BackupInspectScope = "all",
 ): Promise<BackupInspectResult> {
   const engine = isSqliteFileDatabase() ? "sqlite" : "postgresql";
-  const config = await loadAutoBackupConfig();
-
-  // 配置指向本地时，本地来源就是配置里的路径（可能是自定义目录）；
-  // 配置指向远程时，本地来源退回默认目录，用来显示早期遗留的包。
-  const localPath = config.destination === "local" ? config.path : "";
-  const localTarget = createBackupTarget({
-    destination: "local",
-    path: localPath || defaultAutoBackupDir(),
-    remote: DEFAULT_REMOTE_BACKUP_SETTINGS,
-  });
 
   const wantsLocal = scope === "all" || scope === "local";
-  const wantsRemote = (scope === "all" || scope === "remote") && config.destination !== "local";
+  const wantsRemote = scope === "all" || scope === "remote";
 
   const sources: BackupInspectionSource[] = [];
   if (wantsLocal) {
-    sources.push(await inspectTarget(localTarget, "local", "local"));
+    const resolved = await resolveBackupSource("local");
+    if (resolved.ok) {
+      sources.push(await inspectTarget(resolved.target, "local", "local"));
+    }
   }
   if (wantsRemote) {
-    const remoteTarget = createBackupTarget({
-      destination: config.destination,
-      path: config.path,
-      remote: config.remote,
-    });
-    sources.push(await inspectTarget(remoteTarget, "remote", config.destination));
+    const resolved = await resolveBackupSource("remote");
+    if (resolved.ok) {
+      sources.push(await inspectTarget(resolved.target, "remote", resolved.destination));
+    }
   }
 
   return { engine, scope, sources };

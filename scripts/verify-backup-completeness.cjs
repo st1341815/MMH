@@ -6,6 +6,10 @@ const backupSource = fs.readFileSync(path.join(root, "src", "lib", "server", "ba
 const backupPackageSource = fs.readFileSync(path.join(root, "src", "lib", "server", "backup-package.ts"), "utf8");
 const schemaSource = fs.readFileSync(path.join(root, "prisma", "schema.prisma"), "utf8");
 const restoreRouteSource = fs.readFileSync(path.join(root, "src", "app", "api", "v1", "settings", "backup", "route.ts"), "utf8");
+// 恢复的执行体（解包、判断包类型、整库快照换文件 / 逐行导入）住在 restore-task.ts；
+// 路由只负责鉴权与入口。下面几条守卫看的是「路由 + 执行体」这条链路，不是单文件。
+const restoreTaskSource = fs.readFileSync(path.join(root, "src", "lib", "server", "restore-task.ts"), "utf8");
+const restorePipelineSource = `${restoreRouteSource}\n${restoreTaskSource}`;
 const nextConfigSource = fs.readFileSync(path.join(root, "next.config.ts"), "utf8");
 const uploadLimitSource = fs.readFileSync(path.join(root, "src", "lib", "backup-upload-limit.ts"), "utf8");
 
@@ -111,14 +115,15 @@ expect(
   "Next.js proxy body size must use the shared restore upload limit.",
 );
 expect(
-  restoreRouteSource.includes("RESTORE_UPLOAD_LIMIT_BYTES") &&
-  restoreRouteSource.includes("encodeBackupPackage(") &&
-  restoreRouteSource.includes("decodeBackupPackage(") &&
+  restorePipelineSource.includes("RESTORE_UPLOAD_LIMIT_BYTES") &&
+  restorePipelineSource.includes("encodeBackupPackage(") &&
+  restorePipelineSource.includes("decodeBackupPackage(") &&
   !restoreRouteSource.includes('readFile(uploadedFilePath, "utf8")') &&
+  !restoreTaskSource.includes('readFile(uploadedFilePath, "utf8")') &&
   restoreRouteSource.includes("file.size > RESTORE_UPLOAD_LIMIT_BYTES") &&
-  restoreRouteSource.includes("writeRestoreUploadToTemp") &&
-  !restoreRouteSource.includes("128 * 1024 * 1024"),
-  "Restore route must use the shared 512MB limit, read packages through decodeBackupPackage, file.size check, and disk-backed upload.",
+  restorePipelineSource.includes("writeRestoreUploadToTemp") &&
+  !restorePipelineSource.includes("128 * 1024 * 1024"),
+  "Restore route + task must use the shared 512MB limit, read packages through decodeBackupPackage, file.size check, and disk-backed upload.",
 );
 
 // Bond (bond products + bond certificates) must stay wired into every backup

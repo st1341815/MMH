@@ -135,10 +135,18 @@ expect(
 );
 
 // 4. 读取路径
-expect(routeSource.includes("decodeBackupPackage("), "恢复路由必须通过 decodeBackupPackage 读取备份包。");
+// 恢复的执行体在 restore-task.ts（上传与「从备份位置恢复」共用），路由只做鉴权与入口，
+// 所以这条守卫看的是整条恢复链路，而不是单个文件。
+const restoreTaskSource = read("src/lib/server/restore-task.ts");
+const restoreEntrySource = read("src/app/api/v1/settings/backup/restore-entry/route.ts");
+const restorePipelineSource = [routeSource, restoreTaskSource, restoreEntrySource].join("\n");
 expect(
-  !routeSource.includes('readFile(uploadedFilePath, "utf8")'),
-  '恢复路由不得用 readFile(..., "utf8") 读包：压缩包会被当成 UTF-8 文本，直接解析失败。',
+  restorePipelineSource.includes("decodeBackupPackage("),
+  "恢复链路必须通过 decodeBackupPackage 读取备份包。",
+);
+expect(
+  !restorePipelineSource.includes('readFile(uploadedFilePath, "utf8")'),
+  '恢复链路不得用 readFile(..., "utf8") 读包：压缩包会被当成 UTF-8 文本，直接解析失败。',
 );
 
 // 5. 旧入口彻底移除，避免两条并行路径
