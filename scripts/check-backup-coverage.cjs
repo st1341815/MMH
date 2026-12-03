@@ -47,6 +47,8 @@ const INTENTIONAL_EXCLUSIONS = new Map(
     RegistrationCode: "Invite/registration codes are instance-scoped, never part of a household snapshot.",
     SponsorTipIntent: "Instance-scoped sponsor state, not household data.",
     UndoOperation: "Undo history is session-local; restore explicitly clears it.",
+    OperationLog:
+      "Audit trail of what this instance did, not household content: an operation log only means something to the instance that recorded it, and importing another instance's log would point entity ids at rows that never existed here. Kept as-is across a restore, so the restore itself stays visible in the log.",
     StatementMailAutoImportJob:
       "Runtime mailbox fetch queue holding raw email bodies; restore clears it and StatementMailAutoImport re-fetches from the mailbox, so raw message bodies and stale pending items never travel inside a backup package.",
     MmhSchemaMeta: "Schema bookkeeping owned by the migration runner.",
