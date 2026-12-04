@@ -93,7 +93,9 @@ function readReleaseBody(sha, context) {
   const subject = git("log", "-1", "--format=%s", sha);
   const body = git("log", "-1", "--format=%b", sha);
 
-  const imageTag = `${version}-fork.${short}`;
+  // 镜像 tag 就是 package.json 的版本（0.1.93-dev.1，见 scripts/fork-dev-version.cjs）。
+  // build-image.yml 同时会推 sha-<short>，提交维度仍可追溯。
+  const imageTag = version;
   const imageLine = run ? `\`${imagePrefix}:${imageTag}\`` : "未构建（该提交未触发 CI）";
   const ciLine = run
     ? `[run #${run.id}](${run.html_url}) ${run.conclusion ?? run.status}`

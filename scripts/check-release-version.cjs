@@ -68,6 +68,26 @@ const releaseNotes = String(pkg.mmhReleaseNotes || "").trim();
 const manifestChangelog = String(pkg.mmhFnosManifestChangelog || "").trim();
 const downloadUrls = fnosDownloadUrls(version);
 
+// fork dev 预发布线：`<上游版本>-dev.<N>`（维护脚本 scripts/fork-dev-version.cjs）。
+// 这类版本只活在 fork 仓库的 dev 分支：不发上游 Release、不产 FPK/SPK、不进软仓、
+// 不跑 release 触发的 docker 发布，所以下面所有「渠道资产与下载地址」断言对它是假命题，
+// 硬套只会让人误以为版本号写错了。这里只守住两件真会伤到用户的事：
+// 版本在 package.json 与 package-lock 两处一致，应用内「本版说明」没被清空。
+// 一旦 version 回到纯 `0.1.x`（要打正式包），下面的全套断言照旧生效。
+if (/^0\.1\.\d+-dev\.\d+$/.test(version)) {
+  const devLock = readJson("package-lock.json");
+  expect(devLock.version === version, "package-lock.json top-level version must match package.json.");
+  expect(devLock.packages?.[""]?.version === version, "package-lock.json root package version must match package.json.");
+  expect(releaseNotes.length > 0, "package.json must include non-empty mmhReleaseNotes for release/version display.");
+  if (failures.length > 0) {
+    console.error("Release version check failed:");
+    for (const failure of failures) console.error(`- ${failure}`);
+    process.exit(1);
+  }
+  console.log(`Release version check passed for ${version}（fork dev 预发布：跳过上游渠道资产断言）`);
+  process.exit(0);
+}
+
 expect(/^0\.1\.\d+$/.test(version), `package.json version must use 0.1.x format, got ${version || "(empty)"}.`);
 expect(releaseNotes.length > 0, "package.json must include non-empty mmhReleaseNotes for release/version display.");
 expect(manifestChangelog.length > 0, "package.json must include non-empty mmhFnosManifestChangelog for fnOS App Center version notes.");

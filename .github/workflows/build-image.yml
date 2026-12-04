@@ -39,7 +39,12 @@ jobs:
           SHORT=$(echo "$GITHUB_SHA" | cut -c1-7)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
-          echo "tag=${VERSION}-fork.${SHORT}" >> "$GITHUB_OUTPUT"
+          # 版本号本身已带 dev 迭代号（0.1.93-dev.1，见 scripts/fork-dev-version.cjs），
+          # 这里**不再**叠加 -fork.<sha>：叠出来是 0.1.93-dev.1-fork.abc1234，
+          # 既读不出迭代次数，也没法从 tag 判断「这个版本构建过没有」。
+          # 需要按提交定位时用并行的 sha-<short> 标签。
+          echo "tag=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT}" >> "$GITHUB_OUTPUT"
           echo "版本 $VERSION / 提交 $SHORT"
 
       - name: Log in to GHCR
@@ -63,6 +68,7 @@ jobs:
             --build-arg APP_COMMIT_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -t "$IMAGE:latest" \
             -t "$IMAGE:${{ steps.ver.outputs.tag }}" \
+            -t "$IMAGE:${{ steps.ver.outputs.sha_tag }}" \
             .
 
       - name: Verify layer count
@@ -91,7 +97,8 @@ jobs:
         run: |
           docker push "$IMAGE:latest"
           docker push "$IMAGE:${{ steps.ver.outputs.tag }}"
-          echo "已推送 $IMAGE:latest 和 $IMAGE:${{ steps.ver.outputs.tag }}"
+          docker push "$IMAGE:${{ steps.ver.outputs.sha_tag }}"
+          echo "已推送 $IMAGE:latest / $IMAGE:${{ steps.ver.outputs.tag }} / $IMAGE:${{ steps.ver.outputs.sha_tag }}"
 
       - name: Summary
         run: |
