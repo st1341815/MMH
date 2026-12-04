@@ -205,7 +205,7 @@
         {
           "id": "gateway",
           "label": "手机网关",
-          "description": "手机 App 接入用的本地网关：连接状态与管理台入口",
+          "description": "手机 App 接入用的本地网关：地址与 Key 管理命令",
           "icon": "server",
           "surfaces": ["web"],
           "webHref": "/settings/gateway"
