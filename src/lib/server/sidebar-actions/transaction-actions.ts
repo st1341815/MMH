@@ -13,6 +13,12 @@ import {
   type EntryBalanceChange,
 } from "@/lib/server/account-balance";
 import { CREDIT_BILL_IMPACT_SELECT, invalidateCreditCardCycleCacheForAccountIds } from "@/lib/server/credit-card-cycle-cache";
+import {
+  classifyTransactionEditImpact,
+  isTransferCounterpartyOnlyBalanceChange,
+  TRANSACTION_LINKED_ASSET_IMPACT_FIELDS,
+  transactionEditImpactSelect,
+} from "@/lib/transaction-edit-impact";
 import { depositLotBelongsToAccount } from "@/lib/server/deposit-lot-options";
 import { isDepositRedemptionDateAllowed, loadDepositLotBalance, loadLatestDepositInterestDate } from "@/lib/server/deposit-lot-balance";
 import { prepareEntryUndo, saveCreatedEntryUndo, saveEntryUndo } from "@/lib/server/entry-undo";
@@ -60,6 +66,7 @@ import { getServerT } from "@/lib/server/i18n";
 import { touchAccountUsage } from "@/lib/server/account-usage";
 import { creditBillEffectiveDate } from "@/lib/credit/billing";
 import { toStatementMonth, toNumber } from "@/lib/date-utils";
+import { INCOME_EXPENSE_INSTITUTION_TYPES } from "@/lib/institution-rules";
 import {
   isPeriodicDepositInterestPayout,
   normalizeDepositInterestPayoutInput,
@@ -688,13 +695,15 @@ export async function createTransaction(formData: FormData) {
   const installmentPrincipalsRaw = formData.get("installmentPrincipals");
 
   const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-  const postedAt = type === "expense" || type === "income" || type === "transfer" ? (postedAtInput ?? date) : null;
+  const postedAt = type === "expense" || type === "income" || type === "transfer" || type === "combined_repay" ? (postedAtInput ?? date) : null;
   const ctx = await getHouseholdScope();
   const { householdId } = ctx;
   let createdEntryId: string | null = null;
   // 本次确认新建的全部 TxRecord id：投资分支逐腿收集，普通分支在公共成功尾补入。
   // 一次确认只写一条撤销记录，绝不按腿循环调用 saveEntryUndo。
   const createdInvestmentEntryIds: string[] = [];
+  // 「合并还款」：多个资金账户各一笔转账，涉及的账户单独收集（公共尾要按这些清账单缓存）。
+  const combinedRepayAccountIds: string[] = [];
   let touchedFixedAsset = false;
   const fixedAssetAccountIdsToRefresh = new Set<string>();
 
@@ -718,7 +727,140 @@ export async function createTransaction(formData: FormData) {
   }
 
   try {
-    if (type === "transfer") {
+    if (type === "combined_repay") {
+      // 「合并还款」：一个被还款账户 + 最多 3 个资金账户，每个资金账户各落一笔转账
+      // （用户 2026-12 口径：不新增数据结构，明细里就是几笔同日转账）。
+      const targetAccountId = String(formData.get("toAccountId") ?? "").trim();
+      const rowsRaw = String(formData.get("combinedRepayRows") ?? "[]");
+      let repayRows: { accountId: string; amount: number }[] = [];
+      try {
+        const parsed = JSON.parse(rowsRaw);
+        if (Array.isArray(parsed)) {
+          repayRows = parsed
+            .map((row: { accountId?: unknown; amount?: unknown }) => ({
+              accountId: String(row?.accountId ?? "").trim(),
+              amount: round2(Math.abs(Number(row?.amount) || 0)),
+            }))
+            .filter((row) => row.accountId && row.amount > 0);
+        }
+      } catch {
+        repayRows = [];
+      }
+      if (!targetAccountId) return { ok: false as const, error: t("sidebar.action.combinedRepayTargetRequired") };
+      if (repayRows.length === 0) return { ok: false as const, error: t("sidebar.action.combinedRepayRowsRequired") };
+      if (repayRows.length > 3) return { ok: false as const, error: t("sidebar.action.combinedRepayRowLimit") };
+      if (new Set(repayRows.map((row) => row.accountId)).size !== repayRows.length) {
+        return { ok: false as const, error: t("sidebar.action.combinedRepaySameAccount") };
+      }
+      if (repayRows.some((row) => row.accountId === targetAccountId)) {
+        return { ok: false as const, error: t("sidebar.action.combinedRepaySameAccount") };
+      }
+      if (Math.abs(round2(repayRows.reduce((sum, row) => sum + row.amount, 0)) - amountAbs) > 0.005) {
+        return { ok: false as const, error: t("sidebar.action.combinedRepayAmountMismatch") };
+      }
+
+      const createdIds: string[] = [];
+      await prisma.$transaction(async (tx) => {
+        const target = await tx.account.findUnique({ where: { id: targetAccountId }, include: { Institution: true } });
+        if (!target) throw new Error(t("sidebar.action.accountNotFound"));
+        const targetIsLiability = isLoanOrSettlementAccountKind(target.kind);
+        if (target.kind !== AccountKind.bank_credit && !targetIsLiability) {
+          throw new Error(t("sidebar.action.combinedRepayTargetNotLiability"));
+        }
+        if (targetIsLiability && String(target.liabilityDirection ?? "") === "receivable") {
+          // 别人欠我的款项是「收回」，不是还款，资金方向相反。
+          throw new Error(t("sidebar.action.combinedRepayTargetNotLiability"));
+        }
+        const counterpartyInstitution = counterpartyInstitutionId
+          ? await tx.institution.findUnique({ where: { id: counterpartyInstitutionId } })
+          : null;
+
+        for (const row of repayRows) {
+          const fromAcc = await tx.account.findUnique({ where: { id: row.accountId }, include: { Institution: true } });
+          if (!fromAcc) throw new Error(t("sidebar.action.accountNotFound"));
+          const fromKind = String(fromAcc.kind ?? "");
+          const fromIsCash = (fromKind === "cash" || fromKind === "bank_debit" || fromKind === "ewallet")
+            && isIncomeExpensePostingAccount(fromAcc);
+          if (!fromIsCash) throw new Error(t("sidebar.action.combinedRepayFundingNotCash"));
+          if (isSpecialCashTargetAccount(fromAcc)) {
+            throw new Error(t("sidebar.action.specialTargetTransferNotAllowed"));
+          }
+
+          const liabilityMode = inferTransferLiabilityMode({
+            fromAccount: fromAcc,
+            toAccount: target,
+            entryKind: null,
+            source: null,
+            note,
+          });
+          if (targetIsLiability && liabilityMode !== "repay_out") {
+            throw new Error(t("sidebar.action.combinedRepayTargetNotLiability"));
+          }
+          const rowCurrency = resolveSameCurrencyTransfer(fromAcc, target);
+          const signedAmount = -row.amount;
+          const transferSource = liabilityMode ? liabilitySourceForMode(liabilityMode) : ORDINARY_TRANSFER_SOURCE;
+          const transferStatementMonth = statementMonthForTransfer(date, fromAcc, target);
+          const transferCategory = liabilityMode
+            ? await ensureSettlementTransferCategory(tx, householdId)
+            : isCreditCardRepaymentTransfer({
+                type: TransactionType.transfer,
+                accountKind: fromAcc.kind,
+                toAccountKind: target.kind,
+              })
+              ? await resolveCreditCardRepaymentCategory(tx, householdId)
+              : null;
+
+          const duplicate = await findRecentManualTransactionDuplicate(tx, {
+            householdId,
+            type: TransactionType.transfer,
+            date,
+            accountId: fromAcc.id,
+            toAccountId: target.id,
+            amount: signedAmount,
+            categoryId: transferCategory?.id ?? null,
+            note,
+            source: transferSource,
+          });
+          if (duplicate) continue;
+
+          const created = await tx.txRecord.create({
+            data: {
+              accountId: fromAcc.id,
+              accountName: fromAcc.name,
+              toAccountId: target.id,
+              toAccountName: target.name,
+              amount: signedAmount,
+              type: TransactionType.transfer,
+              date,
+              postedAt,
+              categoryId: transferCategory?.id ?? null,
+              categoryName: transferCategory?.name ?? null,
+              counterpartyInstitutionId: counterpartyInstitution?.id ?? null,
+              counterpartyInstitutionName: counterpartyInstitution?.name ?? null,
+              note: note || null,
+              toNote: (toNote || note) || null,
+              currency: rowCurrency,
+              statementMonth: transferStatementMonth,
+              source: transferSource,
+              principalAmount: liabilityMode ? row.amount : null,
+              interestAmount: liabilityMode ? 0 : null,
+              feeAmount: liabilityMode ? 0 : null,
+              ...{ householdId },
+            },
+          });
+          createdIds.push(created.id);
+          await attachEntryTags({ tx, entryId: created.id, householdId, tagIds });
+        }
+      });
+
+      if (createdIds.length > 0) {
+        combinedRepayAccountIds.push(targetAccountId, ...repayRows.map((row) => row.accountId));
+        await applyEntryChangesToAccountBalances(createdIds.map((entryId) => ({ entryId }))).catch(() => {});
+        createdEntryId = createdIds[0];
+        // 公共尾会把 createdEntryId 再收进撤销组，这里只补其余几笔，避免重复登记。
+        createdInvestmentEntryIds.push(...createdIds.slice(1));
+      }
+    } else if (type === "transfer") {
       const formFromAccountId = String(formData.get("fromAccountId") ?? "").trim();
       const formToAccountId = String(formData.get("toAccountId") ?? "").trim();
       const requestedSource = String(formData.get("source") ?? "").trim() || null;
@@ -1689,7 +1831,9 @@ export async function createTransaction(formData: FormData) {
     }
 
     const touchedAccountIds =
-      type === "transfer"
+      type === "combined_repay"
+        ? combinedRepayAccountIds
+        : type === "transfer"
         ? [String(formData.get("fromAccountId") ?? "").trim(), String(formData.get("toAccountId") ?? "").trim()]
         : type === "investment"
           ? [
@@ -3496,7 +3640,7 @@ export async function updateTransactionFromDialog(formData: FormData) {
   const editInstallmentPrincipalsRaw = formData.get("installmentPrincipals");
 
   const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-  const postedAt = type === "expense" || type === "income" || type === "transfer" ? (postedAtInput ?? date) : null;
+  const postedAt = type === "expense" || type === "income" || type === "transfer" || type === "combined_repay" ? (postedAtInput ?? date) : null;
   const earlyEditFundSubtype =
     String(formData.get("fundSubtype") ?? formData.get("subtype") ?? "").trim() ||
     String(formData.get("subtype") ?? "").trim();
@@ -3518,15 +3662,24 @@ export async function updateTransactionFromDialog(formData: FormData) {
   try {
     const ctx = await getHouseholdScope();
     const undo = await prepareEntryUndo(prisma, ctx.householdId, [entryId]);
-    const previousBalanceEntry = await prisma.txRecord.findUnique({
+    const previousImpactEntry = await prisma.txRecord.findUnique({
       where: { id: entryId },
-      select: BALANCE_ENTRY_SELECT,
+      select: {
+        ...BALANCE_ENTRY_SELECT,
+        ...CREDIT_BILL_IMPACT_SELECT,
+        ...transactionEditImpactSelect(TRANSACTION_LINKED_ASSET_IMPACT_FIELDS),
+      },
     });
-    // 账单口径快照：只改备注/分类/标签时账单金额与账期都没变，不必重算整卡账单。
-    const billImpactBefore = await prisma.txRecord.findUnique({
-      where: { id: entryId },
-      select: CREDIT_BILL_IMPACT_SELECT,
-    });
+    const previousBalanceEntry = previousImpactEntry;
+    const billImpactBefore = previousImpactEntry;
+    const undoEntryIndex = undo?.entryIds.indexOf(entryId) ?? -1;
+    const originalTagIds = (undoEntryIndex >= 0
+      ? undo?.snapshots[undoEntryIndex]?._entryTagIds as string[] | undefined
+      : undefined) ?? [];
+    const tagsChanged = classifyTransactionEditImpact(
+      { tagIds: originalTagIds },
+      { tagIds },
+    ).presentation;
     let investRecalcAccountId: string | null = null;
     let investRecalcFundCode: string | null = null;
     const fixedAssetAccountId = String(formData.get("fixedAssetAccountId") ?? "").trim();
@@ -3545,7 +3698,9 @@ export async function updateTransactionFromDialog(formData: FormData) {
       if (entry.accountId) touchedAccountIds.add(entry.accountId);
       if (entry.toAccountId) touchedAccountIds.add(entry.toAccountId);
 
-      await replaceEntryTags({ tx, entryId, householdId: entry.householdId, tagIds });
+      if (tagsChanged) {
+        await replaceEntryTags({ tx, entryId, householdId: entry.householdId, tagIds });
+      }
 
       if (type === "transfer") {
         const formFromAccountId = String(formData.get("fromAccountId") ?? "").trim();
@@ -3991,11 +4146,23 @@ export async function updateTransactionFromDialog(formData: FormData) {
       const formHasDepositLot = formData.has("depositSourceEntryId");
       const formDepositLotId = String(formData.get("depositSourceEntryId") ?? "").trim();
 
-      const [acc, cat] = await Promise.all([
+      const [acc, cat, counterpartyInstitution] = await Promise.all([
         accountId ? tx.account.findUnique({ where: { id: accountId }, include: { Institution: true } }) : Promise.resolve(null),
         categoryId ? tx.category.findUnique({ where: { id: categoryId } }) : Promise.resolve(null),
+        counterpartyInstitutionId
+          ? tx.institution.findFirst({
+              where: {
+                id: counterpartyInstitutionId,
+                householdId: ctx.householdId,
+                type: { in: [...INCOME_EXPENSE_INSTITUTION_TYPES] },
+              },
+            })
+          : Promise.resolve(null),
       ]);
       if (!acc) throw new Error(t("investForm.selectAccount"));
+      if (counterpartyInstitutionId && !counterpartyInstitution) {
+        throw new Error("收支对向方不能选择往来人员、往来组织或家庭成员");
+      }
       touchedAccountIds.add(acc.id);
       if (type === "income" && formHasDepositLot && formDepositLotId
         && !(await depositLotBelongsToAccount({ householdId: ctx.householdId, accountId: acc.id, lotId: formDepositLotId }))) {
@@ -4062,6 +4229,8 @@ export async function updateTransactionFromDialog(formData: FormData) {
         accountName: acc.name,
         categoryId: cat ? cat.id : null,
         categoryName: cat?.name ?? null,
+        counterpartyInstitutionId: counterpartyInstitution?.id ?? null,
+        counterpartyInstitutionName: counterpartyInstitution?.name ?? null,
         statementMonth,
         ...(type === "income" && formHasDepositLot
           ? { depositSourceEntryId: formDepositLotId || null }
@@ -4176,8 +4345,23 @@ export async function updateTransactionFromDialog(formData: FormData) {
     }
 
     const updatedEntry = await prisma.txRecord.findUnique({ where: { id: entryId } });
+    const editImpact = classifyTransactionEditImpact(
+      previousImpactEntry ? { ...previousImpactEntry, tagIds: originalTagIds } : null,
+      updatedEntry ? { ...updatedEntry, tagIds } : null,
+    );
+    const existingFixedAssetLink = type === "expense" && fixedAssetAccountId
+      ? await prisma.propertyTransaction.findFirst({
+          where: { householdId: ctx.householdId, cashEntryId: entryId, deletedAt: null },
+          select: { accountId: true, propertyAssetId: true },
+        })
+      : null;
+    const fixedAssetLinkChanged = Boolean(fixedAssetAccountId) && (
+      !existingFixedAssetLink ||
+      existingFixedAssetLink.accountId !== fixedAssetAccountId ||
+      Boolean(fixedAssetAssetId && existingFixedAssetLink.propertyAssetId !== fixedAssetAssetId)
+    );
     if (updatedEntry) {
-      if (type === "expense" && fixedAssetAccountId) {
+      if (type === "expense" && fixedAssetAccountId && (fixedAssetLinkChanged || editImpact.linkedAsset)) {
         await linkExpenseToFixedAsset(prisma, {
           householdId: ctx.householdId,
           propertyAccountId: fixedAssetAccountId,
@@ -4188,7 +4372,7 @@ export async function updateTransactionFromDialog(formData: FormData) {
         touchedAccountIds.add(fixedAssetAccountId);
         fixedAssetAccountIdsToRecalc.add(fixedAssetAccountId);
         touchedFixedAsset = true;
-      } else {
+      } else if (editImpact.linkedAsset) {
         const syncResult = await syncLinkedFixedAssetTransactionFromCashEntry(prisma, {
           householdId: ctx.householdId,
           cashEntry: updatedEntry,
@@ -4202,7 +4386,18 @@ export async function updateTransactionFromDialog(formData: FormData) {
         }
       }
     }
-    await applyEntryChangesToAccountBalances([{ entryId, previous: previousBalanceEntry }]).catch(() => {});
+    const balanceEntryChanged = editImpact.balance;
+    if (balanceEntryChanged || type === "investment" || touchedFixedAsset) {
+      const transferCounterpartyOnlyBalanceChange = type === "transfer"
+        && isTransferCounterpartyOnlyBalanceChange(previousBalanceEntry, updatedEntry);
+      const balanceAccountIds = transferCounterpartyOnlyBalanceChange
+        ? [previousBalanceEntry?.toAccountId, updatedEntry?.toAccountId]
+        : undefined;
+      await applyEntryChangesToAccountBalances(
+        [{ entryId, previous: previousBalanceEntry }],
+        balanceAccountIds ? { accountIds: balanceAccountIds } : undefined,
+      ).catch(() => {});
+    }
     await invalidateCreditCardCycleCacheForAccountIds(touchedAccountIds, {
       billImpact: { before: billImpactBefore, after: updatedEntry },
     }).catch(() => {});

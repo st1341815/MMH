@@ -471,7 +471,7 @@ function writeInfoFile(options = {}) {
   const extractSizeLine = options.extractSizeKb ? `extractsize="${options.extractSizeKb}"\n` : "";
   write(path.join(stageDir, "INFO"), `package="${appName}"
 version="${version}"
-displayname="MMH"
+displayname="MMH 记账"
 description="MMH 家庭记账与全资产管理，本地优先，程序和账本数据只保存在你自己的设备或 NAS 上，不经过第三方云端。记账：支出、收入、转账、代付、借贷与还款，多账本、多币种、分类标签与成员。资产：信用卡分期、房贷重算、基金定投、股票盈亏、存款理财、房产保险。功能：报表对账、周期自动记账、导入导出、AI 识别、附件、撤销恢复与备份。多端：PC 与手机浏览器、Windows 桌面端、Android App 与开放 API。安装形态：飞牛 fnOS、群晖 DSM、Docker。"
 maintainer="frankluise5220"
 support_url="https://github.com/frankluise5220/MMH"
@@ -1460,6 +1460,15 @@ apply_node_memory_limit() {
       NODE_OPTIONS="\${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=$MMH_NODE_MAX_OLD_SPACE_MB"
       ;;
   esac
+  # 遗留的「每账户一条明细分页 cookie」会把 Cookie 头撑过 Node 的 16KB 上限并回
+  # 431；抬到 64KB 让这些浏览器还能打开、由前端清理（见 docker-entrypoint.sh）。
+  case "\${NODE_OPTIONS:-}" in
+    *--max-http-header-size*)
+      ;;
+    *)
+      NODE_OPTIONS="\${NODE_OPTIONS:+$NODE_OPTIONS }--max-http-header-size=65536"
+      ;;
+  esac
   export MMH_NODE_MAX_OLD_SPACE_MB NODE_OPTIONS
 }
 
@@ -2145,7 +2154,7 @@ function writeDsmAppConfig() {
   const config = JSON.stringify({
     ".url": {
       [dsmAppName]: {
-        title: "MMH",
+        title: "MMH 记账",
         desc: "本地优先的家庭记账与全资产管理工具",
         icon: "images/mmh-{0}.png",
         type: "url",

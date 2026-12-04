@@ -1,10 +1,23 @@
 "use client";
 
+import type { EntryEditField } from "@/lib/entry-edit-refresh";
+
 export const FINANCE_DATA_CHANGED_EVENT = "mmh:finance:changed";
+export const DETAIL_ROW_OPTIMISTIC_PATCH_EVENT = "mmh:detail:optimistic-row-patch";
+
+export type OptimisticDetailRowPatchDetail = {
+  transactionId: string;
+  entryId: string;
+  patch?: Record<string, unknown>;
+  recalculateBalance?: { accountId: string; accountKind?: string | null; todayKey?: string };
+  phase: "apply" | "rollback" | "commit";
+};
 
 export type FinanceDataChangedDetail = {
   reason?: string;
   accountIds?: string[];
+  /** Accounts whose balances actually changed; omitted means `accountIds`. */
+  balanceAccountIds?: string[];
   entryIds?: string[];
   deletedEntryIds?: string[];
   statementMonth?: string;
@@ -15,6 +28,18 @@ export type FinanceDataChangedDetail = {
    * Absent/true keeps the previous full-refresh behavior.
    */
   balanceChanged?: boolean;
+  /**
+   * 这次编辑实际改到的字段维度。明细页据此用 `planEntryEditRefresh` 决定
+   * 「本行补丁 / 重算逐笔余额 / 是否重取」，不再靠 `balanceChanged` 一刀切。
+   * 没带的旧事件（导入、撤销、通知落账…）仍走原来的结构刷新。
+   */
+  editFields?: EntryEditField[];
+  /**
+   * 与 `editFields` 配套的行内补丁。明细页判定「不必重取」时用它把**本视图真正读的
+   * 那个缓存桶**补齐 —— 共享桶 / `:hide` 变体的余额无法在本地重算，store 层会跳过
+   * 金额补丁，但行字段本身仍是同一份值。
+   */
+  rowEditPatch?: Record<string, unknown>;
   /**
    * 对账锁定 / 解锁落库后的两列（`reason === "entry-reconcile"` 时带）。
    * 明细页据此按 id 就地改行：锁标记立刻出现 / 消失，余额列与行集合都不动。
@@ -36,6 +61,10 @@ export function compactFinanceAccountIds(ids: Array<string | null | undefined>) 
 
 export function dispatchFinanceDataChanged(detail: FinanceDataChangedDetail = {}) {
   window.dispatchEvent(new CustomEvent(FINANCE_DATA_CHANGED_EVENT, { detail }));
+}
+
+export function dispatchOptimisticDetailRowPatch(detail: OptimisticDetailRowPatchDetail) {
+  window.dispatchEvent(new CustomEvent(DETAIL_ROW_OPTIMISTIC_PATCH_EVENT, { detail }));
 }
 
 /**

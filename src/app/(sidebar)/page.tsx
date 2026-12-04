@@ -85,7 +85,7 @@ import { loadRepoShellData } from "@/lib/server/repo-shell-data";
 import { computePositionDisplay } from "@/lib/invest-balance";
 import { revalidateAfterInvestChange, revalidateAfterTxChange } from "@/lib/server/revalidate";
 import { compareDetailEntriesAsc, compareDetailEntriesDescBy, getDetailEntryDisplayDate } from "@/lib/detail-entry-order";
-import { parseDetailFiltersParam, parseDetailTableFiltersParam } from "@/lib/detail-search";
+import { detailFilterScopeKey, loadDetailFilterState } from "@/lib/server/detail-filter-state";
 import { rowWithLinkedInvestmentDisplayDate } from "@/lib/entry-reorder";
 import { loadEntryLinkedInvestmentDisplay } from "@/lib/server/entry-business-display";
 import { SIDEBAR_CREDIT_CARD_LABEL_TEMPLATE,
@@ -132,10 +132,11 @@ import {
   DETAIL_ALL_PAGE_SIZE,
   DETAIL_LAST_FIT_ROWS_COOKIE,
   DETAIL_PAGED_FIRST_FETCH_ROWS,
+  DETAIL_PREFERENCES_COOKIE,
   decodeDetailPaginationPreference,
-  detailPaginationCookieName,
   normalizeDetailPage,
   normalizeDetailPageSize,
+  readDetailPaginationPreferenceCookieValue,
 } from "@/lib/detail-pagination-preference";
 import { ACCOUNT_LABEL_FIELDS_COOKIE, accountLabelFieldsFromCookieValue } from "@/lib/server/account-label-fields";
 import { getServerT } from "@/lib/server/i18n";
@@ -380,16 +381,9 @@ export default async function Home({
     stockTab?: string;
     /** 绑定货基的钱包明细：1 = 表头「收益」开关勾上，列出货基收益行。 */
     showMoneyIncome?: string;
-    /**
-     * 明细筛选（服务端口径 JSON）。表头列筛选在分页模式下就下推到这里，
-     * 作用于「时间轴范围内的全部记录」，首屏第一页与 total 都按它算。
-     */
-    filters?: string;
-    /**
-     * 表头筛选的**展示口径** JSON（漏斗勾选值，与 `filters` 的服务端口径一一对应）。
-     * 只用来恢复勾选态与首屏徽标；查询一律用 `filters`。
-     */
-    tableFilters?: string;
+    // 表头筛选（第三层结果集）不再走 URL：URL 只留视图 / 时间轴 / 页码，筛选状态存在
+    // `DetailFilterState`（按账簿 + 用户 + 作用域）。老链接上残留的 filters / tableFilters
+    // 一律忽略，客户端第一次改筛选时会把它们从地址栏清掉。
     billMonth?: string;
     hideZeroBills?: string;
     hideSettledBills?: string;
@@ -490,7 +484,10 @@ export default async function Home({
   const accountLabelFields = accountLabelFieldsFromCookieValue(cookieStore.get(ACCOUNT_LABEL_FIELDS_COOKIE)?.value);
   const isAllCashViewParam = viewParamValue === "allcash";
   const detailPaginationPref = decodeDetailPaginationPreference(
-    cookieStore.get(detailPaginationCookieName(isAllCashViewParam ? ALL_CASH_DETAIL_SCOPE_ID : accountId))?.value,
+    readDetailPaginationPreferenceCookieValue(
+      cookieStore.get(DETAIL_PREFERENCES_COOKIE)?.value,
+      isAllCashViewParam ? ALL_CASH_DETAIL_SCOPE_ID : accountId,
+    ),
   );
   // 该账户还没有自己的落地值时（新账户 / 清过 cookie），用这台设备最近一次
   // 自适应量到的行数当首屏兜底。同一窗口里所有账户能放的行数是一样的，比写死
@@ -805,9 +802,11 @@ export default async function Home({
     : Math.max(pageSize, DETAIL_PAGED_FIRST_FETCH_ROWS);
   // 首屏那一页也要按显示层口径排除余额校准行，否则「共 N 条」和页码会把
   // 隐藏的行算进去，翻页时还会冒出来。导出不走这里，仍是整份口径。
-  const pagedDetailScopedFilters = parseDetailFiltersParam(
-    Array.isArray(params?.filters) ? params.filters[0] : params?.filters,
-  ) ?? {};
+  // 表头筛选（第三层结果集）不再走 URL：服务端按 (账簿, 用户, 作用域) 从
+  // `DetailFilterState` 读最新一份。URL 里残留的 filters / tableFilters 一律忽略。
+  const detailFilterScope = detailFilterScopeKey(detailScopeAccountId, isInvestAccount);
+  const detailFilterState = await loadDetailFilterState(ctx.user?.id ?? "", householdId, detailFilterScope);
+  const pagedDetailScopedFilters = detailFilterState?.server ?? {};
   // 默认隐藏口径（收益 / 余额校准）要保留在分母里；表头筛选不能进分母。
   const implicitDetailHiddenOrigins = Array.from(new Set([
     ...(showMoneyIncomeToggle && params?.showMoneyIncome !== "1"
@@ -836,8 +835,9 @@ export default async function Home({
         // 绑货基的钱包 / 全部收支记录：「收益」开关没勾就在 SQL 显示层排除货基
         // 收益行；余额折叠链不过滤，收益仍然计入账户余额（只是不在表里列出）。
         //
-        // 表头列筛选（分页模式下推）也从 URL 的 `filters` 进来：首屏第一页就是按
-        // 「时间轴范围内的全部记录」筛过的结果，`total` 也是筛选后的总数。
+        // 表头列筛选（分页模式下推）来自 `DetailFilterState`（按账簿/用户/作用域
+        // 存的那一份，已不再写 URL）：首屏第一页就是按「时间轴范围内的全部记录」
+        // 筛过的结果，`total` 也是筛选后的总数。
         JSON.stringify({
           ...hidFilter,
           filters: {
@@ -1328,7 +1328,7 @@ export default async function Home({
 
   // Build hierarchical SmartSelect options: grouped by AccountGroup (isHeader),
   // ungrouped accounts shown flat with institution as subLabel
-  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null };
+  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionName?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null };
   const joinSSSubLabel = (parts: Array<string | null | undefined>) => {
     const result: string[] = [];
     const seen = new Set<string>();
@@ -1366,6 +1366,8 @@ export default async function Home({
           investProductType: a.investProductType ?? null,
           liabilityDirection: a.liabilityDirection ?? null,
           institutionId: a.institutionId || null,
+          // 合并还款按「往来对象」分组时，机构名是贷款账户唯一可读的对象名。
+          institutionName: a.institutionName || null,
           institutionType: a.institutionType || null,
           counterpartyId: a.counterpartyId || null,
           counterpartyName: a.counterpartyName || null,
@@ -1411,6 +1413,7 @@ export default async function Home({
         investProductType: a.investProductType ?? null,
         liabilityDirection: a.liabilityDirection ?? null,
         institutionId: a.institutionId || null,
+        institutionName: a.institutionName || null,
         institutionType: a.institutionType || null,
         counterpartyId: a.counterpartyId || null,
         counterpartyName: a.counterpartyName || null,
@@ -1434,6 +1437,7 @@ export default async function Home({
       investProductType: a.investProductType ?? null,
       liabilityDirection: a.liabilityDirection ?? null,
       institutionId: a.institutionId || null,
+      institutionName: a.institutionName || null,
       institutionType: a.institutionType || null,
       counterpartyId: a.counterpartyId || null,
       counterpartyName: a.counterpartyName || null,
@@ -4158,12 +4162,11 @@ export default async function Home({
                   initialPage={safeDetailPage}
                   initialPageSize={pageSize}
                   initialDateRange={initialDetailDateRange ?? undefined}
-                  // 表头筛选的初值由服务端从 URL 解出来传下去：客户端自己读
+                  // 表头筛选的初值来自服务端保存的那份（不再读 URL）：客户端自己读
                   // `window.location` 会让首帧（SSR 无徽标 / 客户端有徽标）对不上，
                   // hydration 失败后整张表重建，徽标会先闪 `null` 再闪 `0/0`。
-                  initialTableFilters={parseDetailTableFiltersParam(
-                    Array.isArray(params?.tableFilters) ? params.tableFilters[0] : params?.tableFilters,
-                  ) ?? undefined}
+                  initialTableFilters={detailFilterState?.display ?? undefined}
+                  initialServerFilters={detailFilterState?.server ?? undefined}
                   initialDetailAll={detailAll}
                   initialEntriesFromClientCache={useClientDetailCache}
                   initialClientDetailCacheHint={params?._detailCache === "1"}
