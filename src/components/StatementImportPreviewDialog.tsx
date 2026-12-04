@@ -154,6 +154,12 @@ export type StatementImportPreviewItem = {
     statementPeriodStart?: string;
     statementPeriodEnd?: string;
     statementDueDate?: string;
+    /**
+     * [FORK] AI 识别阶段的证据闸门结论（"原文找不到这个金额" 之类）。
+     * 有值时这一行在预览里标红——只做提示，不阻止导入：用户看到的
+     * 是他自己的账单，最终判断权在他手上。
+     */
+    evidenceWarning?: string;
   };
 };
 
@@ -1985,6 +1991,15 @@ export function StatementImportPreviewDialog({
       filterText: previewStatusText,
       render: (row) => {
         const statusText = previewStatusText(row);
+        // [FORK] 证据存疑优先于一切状态：先让人看见"这行跟原文对不上"
+        const evidenceWarning = row.item._meta?.evidenceWarning;
+        if (evidenceWarning) {
+          return (
+            <span className="rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-bold text-red-700" title={evidenceWarning}>
+              {t("statementImportPreview.evidenceWarning")}
+            </span>
+          );
+        }
         const creationStatus = row.ready ? previewCreationStatus(row) : null;
         if (creationStatus) {
           const className = creationStatus.kind === "owned"
@@ -2153,6 +2168,9 @@ export function StatementImportPreviewDialog({
                   </div>
                 )}
                 rowClassName={(row) => {
+                  // [FORK] 证据存疑优先：整行淡红。表格里数字密集，
+                  // 只靠状态列的小徽章根本注意不到——而"金额跟原文对不上"必须一眼看见。
+                  if (row.item._meta?.evidenceWarning) return "bg-red-50/60";
                   const creationStatus = previewCreationStatus(row);
                   if (creationStatus?.kind === "owned") return "bg-emerald-50/70";
                   if (creationStatus) return "bg-violet-50/70";

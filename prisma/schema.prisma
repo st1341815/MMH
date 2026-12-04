@@ -459,6 +459,43 @@ model DistillLog {
   @@index([userConfirmed])
 }
 
+/// [FORK] AI 识别证据审计：把「模型说了什么」和「截图原文里到底有什么」并排存下来。
+///
+/// 存在的理由不是合规，是回归：OCR/VLM 的幻觉是间歇性的，出问题时唯一能回答
+/// 「这条 38.50 是从哪来的」的就是这份记录。同时也用来统计真实误报率——
+/// 闸门默认 warn 不拦，靠这份数据决定能不能升到 enforce。
+model AiIngestEvidence {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  householdId String?
+  /// chat（识别阶段）| import（入库阶段）
+  stage     String
+  /// off | warn | enforce —— 记录当时的开关，否则事后再看无法解释为什么没拦
+  gateMode  String   @default("warn")
+  /// 整批最严判定：pass | warn | reject
+  verdict   String
+  itemCount   Int @default(0)
+  rejectCount Int @default(0)
+  warnCount   Int @default(0)
+  /// enforce 模式下因闸门被阻断自动入库
+  blocked Boolean @default(false)
+  /// 原文疑似交易行数 vs 实际提取条数；两者不等说明可能漏读
+  candidateRows Int?
+  extractedRows Int?
+  /// 逐条明细 ItemGate[]（JSON）
+  items String?
+  /// 实际落库条数
+  importedCount Int?
+  /// 用户在已标红的情况下仍然导入 —— 用来评估闸门是否过严
+  overrodeWarnings Boolean @default(false)
+  modelName String?
+  latencyMs Int?
+
+  @@index([createdAt])
+  @@index([householdId, createdAt])
+  @@index([verdict])
+}
+
 model EntryTag {
   entryId      String
   tagId        String

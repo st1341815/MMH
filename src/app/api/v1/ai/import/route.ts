@@ -23,6 +23,8 @@ import { isRuralBankName } from "@/lib/statement/credit-card-institution";
 import type { ParsedItem } from "@/lib/ai/parser";
 import { isSpendableAccount } from "@/lib/account-kind-utils";
 import { ENTRY_ORIGIN_AI_IMPORT } from "@/lib/transaction-semantics";
+// [FORK] 证据审计：把闸门结果与最终落库情况一起留存
+import { recordIngestEvidence } from "@/lib/ai/evidence-audit";
 
 export const runtime = "nodejs";
 
@@ -82,6 +84,23 @@ const BodySchema = z.object({
     fundName: z.string().optional(),
     fundProductType: z.string().optional(),
   }).optional(),
+  /**
+   * [FORK] 识别阶段的证据闸门结果，由前端把 /ai/chat 返回的 gate 原样回传。
+   * 全部可选：老的客户端不传也能正常导入，只是审计里会记成 unverified。
+   */
+  evidence: z.object({
+    mode: z.string().optional(),
+    verdict: z.string().optional(),
+    applied: z.boolean().optional(),
+    rejectCount: z.number().optional(),
+    warnCount: z.number().optional(),
+    blocked: z.boolean().optional(),
+    candidateRows: z.number().optional(),
+    extractedRows: z.number().optional(),
+    modelName: z.string().optional(),
+    latencyMs: z.number().optional(),
+    items: z.array(z.record(z.string(), z.unknown())).optional(),
+  }).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -97,7 +116,7 @@ export async function POST(req: NextRequest) {
   }
   const { hidFilter, householdId } = scope;
 
-  const { items, defaultAccountName, accountId: requestAccountId, fundContext } = parsed.data;
+  const { items, defaultAccountName, accountId: requestAccountId, fundContext, evidence } = parsed.data;
   if (!items?.length) {
     return NextResponse.json({ ok: false, code: "NOTHING_TO_IMPORT", error: "没有可导入的记录" }, { status: 400 });
   }
@@ -838,6 +857,37 @@ export async function POST(req: NextRequest) {
     }
     // Client-side handles page refresh
   }
+
+  // ── [FORK] 证据审计 ──
+  // 这里记的是「最终落库」的口径：用户是否在已标红的情况下仍然导入、
+  // 实际写进去几条。识别态的指标由 /ai/chat 那边单独记一条 stage=chat。
+  const evidenceWarn = (evidence?.rejectCount ?? 0) + (evidence?.warnCount ?? 0);
+  // 前端回传的是 /ai/chat 的 GateReport，里面没有总的 verdict 字段，
+  // 所以这里按计数推导；只有完全没带 evidence 才记 unverified。
+  const evidenceVerdict: "pass" | "warn" | "reject" | "unverified" = !evidence
+    ? "unverified"
+    : (evidence.rejectCount ?? 0) > 0
+      ? "reject"
+      : (evidence.warnCount ?? 0) > 0
+        ? "warn"
+        : "pass";
+  void recordIngestEvidence({
+    stage: "import",
+    householdId,
+    gateMode: evidence?.mode,
+    verdict: evidenceVerdict,
+    itemCount: items.length,
+    rejectCount: evidence?.rejectCount,
+    warnCount: evidence?.warnCount,
+    blocked: evidence?.blocked,
+    candidateRows: evidence?.candidateRows ?? null,
+    extractedRows: evidence?.extractedRows ?? items.length,
+    items: evidence?.items,
+    importedCount: createdCount,
+    overrodeWarnings: evidenceWarn > 0 && createdCount > 0,
+    modelName: evidence?.modelName,
+    latencyMs: evidence?.latencyMs,
+  });
 
   return NextResponse.json({
     ok: true,

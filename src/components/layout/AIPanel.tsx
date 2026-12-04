@@ -2,6 +2,8 @@
 import { ModalLayer } from "@/components/ModalLayer";
 import dynamic from "next/dynamic";
 import type { StatementImportPreviewItem } from "@/components/StatementImportPreviewDialog";
+// [FORK] 证据闸门的类型（type-only，不会把服务端逻辑打进前端包）
+import type { GateReport, ItemGate } from "@/lib/ai/evidence";
 
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { createPortal } from "react-dom";
@@ -64,6 +66,8 @@ type ImportConfirmItem = {
   item: ParsedItem;
   ready: boolean;
   missingFields: string[];
+  /** [FORK] 证据闸门对该条的判定；有硬伤时卡片标红。 */
+  gate?: ItemGate;
 };
 
 type UpdatePreview = {
@@ -273,6 +277,76 @@ function formatRecognitionPreviewText(items: ParsedItem[], t: (key: string, para
   return `${t("aiPanel.preview.title", { count: items.length })}\n${lines.join("\n\n")}${rest}`;
 }
 
+/* ---- [FORK] 证据闸门展示 ---- */
+
+const GATE_REASON_KEYS: Record<string, string> = {
+  amount_not_found: "aiPanel.gate.reasonAmountNotFound",
+  amount_near_miss: "aiPanel.gate.reasonAmountNearMiss",
+  raw_text_mismatch: "aiPanel.gate.reasonRawText",
+  account_tail_mismatch: "aiPanel.gate.reasonAccountTail",
+  date_inferred: "aiPanel.gate.reasonDateInferred",
+  type_unverified: "aiPanel.gate.reasonTypeUnverified",
+  low_confidence: "aiPanel.gate.reasonLowConfidence",
+  no_anchor: "aiPanel.gate.reasonNoAnchor",
+};
+
+function gateReasonLabel(reason: string, t: (key: string, params?: Record<string, string | number>) => string): string {
+  const key = GATE_REASON_KEYS[reason];
+  return key ? t(key) : reason;
+}
+
+/**
+ * 把闸门结论挂到预览行上（完整导入预览弹窗靠 _meta.evidenceWarning 标红）。
+ * 只挂"有话说"的行：pass 的行保持原样，多一个空字段会拖慢整表渲染。
+ */
+function withGateWarning(
+  preview: StatementImportPreviewItem,
+  gate: GateReport | null | undefined,
+  index: number,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): StatementImportPreviewItem {
+  const g = gate?.items.find((x) => x.index === index);
+  if (!g || g.verdict === "pass" || g.reasons.length === 0) return preview;
+  const warning = g.reasons.map((r) => gateReasonLabel(r, t)).join("；");
+  return { ...preview, _meta: { ...(preview._meta ?? {}), evidenceWarning: warning } };
+}
+
+/**
+ * 把闸门结果翻成人话贴在识别结果后面。
+ *
+ * 目的不是让用户逐条去改，而是让他一眼看出「哪几条是原文里实打实有的、
+ * 哪几条是模型补出来的」。补的那些才需要抬眼看一下——这比笼统的
+ * 「AI 结果仅供参考」有用得多。
+ */
+function formatGateReportText(
+  gate: GateReport,
+  items: ParsedItem[],
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  if (!gate.applied) return "";
+  const flagged = gate.items.filter((g) => g.verdict !== "pass");
+  const lines: string[] = [];
+  if (flagged.length === 0) {
+    lines.push(t("aiPanel.gate.pass"));
+  } else {
+    for (const g of flagged.slice(0, 8)) {
+      const amount = formatMoney(Math.abs(Number(items[g.index]?.amount ?? 0)));
+      const reasons = g.reasons.map((r) => gateReasonLabel(r, t)).join("；");
+      lines.push(t("aiPanel.gate.row", { index: g.index + 1, amount, reasons }) + (g.rechecked ? t("aiPanel.gate.rechecked") : ""));
+    }
+    const extra = flagged.length - 8;
+    if (extra > 0) lines.push(t("aiPanel.preview.more", { count: extra }));
+  }
+  const missing = gate.coverage.candidateRows - gate.coverage.extracted;
+  if (gate.coverage.suspectIncomplete && missing > 0) {
+    lines.push(t("aiPanel.gate.coverage", { count: missing, rows: gate.coverage.missingRows.slice(0, 3).join(" / ") }));
+  }
+  if (gate.mode === "enforce" && gate.items.some((g) => g.wouldReject)) {
+    lines.push(t("aiPanel.gate.blocked"));
+  }
+  return `${t("aiPanel.gate.title", { summary: `${flagged.length}/${gate.items.length}` })}\n${lines.join("\n")}`;
+}
+
 const StatementImportPreviewDialog = dynamic(
   () => import("@/components/StatementImportPreviewDialog").then((mod) => ({ default: mod.StatementImportPreviewDialog })),
   { ssr: false },
@@ -377,6 +451,12 @@ export function AIPanel({
   const [collapsed, setCollapsedState] = useState(() => initialCollapsed || getAiPanelCollapsedPreference());
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialog | null>(null);
   const [importConfirmDialog, setImportConfirmDialog] = useState<ImportConfirmDialog | null>(null);
+  /**
+   * [FORK] 最近一次识别带回的证据闸门结果：既用于标红，导入时原样回传给服务端审计。
+   * 用 ref 而不是 state —— 自动入库走 setTimeout 触发，state 的更新时序不确定，
+   * 而 ref 在 presentImportItems 里同步写入，runImport 读到的必然是这一批的结果。
+   */
+  const lastGateRef = useRef<GateReport | null>(null);
   /** >5 条时打开完整导入预览弹窗，items 是弹窗可编辑的候选行。 */
   const [bulkPreview, setBulkPreview] = useState<StatementImportPreviewItem[] | null>(null);
   /** 最近一次成功导入：用于精确撤销并把候选行放回可修改状态。 */
@@ -623,7 +703,7 @@ export function AIPanel({
     return data;
   }
 
-  async function importItems(items: ParsedItem[]) {
+  async function importItems(items: ParsedItem[], evidence?: GateReport | null) {
     const defaultAcc = (defaultAccountName ?? "").trim();
     const viewAccount = getViewAccountContext();
     const res = await fetch("/api/v1/ai/import", {
@@ -633,6 +713,8 @@ export function AIPanel({
         items,
         accountId: viewAccount.accountId,
         defaultAccountName: defaultAcc || viewAccount.accountName || undefined,
+        // [FORK] 把识别时的证据判定回传，服务端据此写审计（用户是否无视告警仍导入）
+        evidence: evidence ?? undefined,
       }),
     });
     if (!res.ok) throw new Error(await readApiError(res, `HTTP ${res.status}`));
@@ -685,7 +767,12 @@ export function AIPanel({
     keyPrefix = "ai",
     allowAutoImport = true,
     directImport = true,
+    gate?: GateReport | null,
   ) {
+    // [FORK] 闸门结果整批留存：标红要用它，导入时还要把它回传给服务端审计。
+    lastGateRef.current = gate ?? null;
+    const gateText = gate ? formatGateReportText(gate, allItems, t) : "";
+    const withGate = (base: string) => (gateText ? `${base}\n\n${gateText}` : base);
     const finalAction = buildFinalActionText(allItems, t);
     const autoImport = allowAutoImport
       && directImport
@@ -697,7 +784,7 @@ export function AIPanel({
       setBulkPreview(null);
       setMessages((m) => [...m, {
         role: "assistant",
-        text: `${t("aiPanel.autoImportNoConfirm")}\n\n${formatRecognitionPreviewText(allItems, t)}`,
+        text: withGate(`${t("aiPanel.autoImportNoConfirm")}\n\n${formatRecognitionPreviewText(allItems, t)}`),
         trace,
       }]);
       // 等本轮 handleSend 的 finally 把 loading 复位后再跑，避免与解析态互相覆盖。
@@ -706,8 +793,8 @@ export function AIPanel({
     }
     if (allItems.length > AI_BULK_PREVIEW_THRESHOLD) {
       setImportConfirmDialog(null);
-      setBulkPreview(allItems.map(toStatementPreviewItem));
-      setMessages((m) => [...m, { role: "assistant", text: `${finalAction}\n${t("aiPanel.bulkPreviewOpened")}`, trace }]);
+      setBulkPreview(allItems.map((item, i) => withGateWarning(toStatementPreviewItem(item), gate, i, t)));
+      setMessages((m) => [...m, { role: "assistant", text: withGate(`${finalAction}\n${t("aiPanel.bulkPreviewOpened")}`), trace }]);
       return;
     }
     const importData = allItems.map((item, i) => ({
@@ -715,13 +802,14 @@ export function AIPanel({
       item,
       ready: isRowReadyForImport(item),
       missingFields: getMissingFields(item, t),
+      gate: gate?.items?.find((g) => g.index === i),
     }));
     setImportConfirmDialog({
       items: importData,
       selectedKeys: new Set(importData.filter((it) => it.ready).map((it) => it.key)),
       selectAll: importData.every((it) => it.ready),
     });
-    setMessages((m) => [...m, { role: "assistant", text: `${finalAction}\n\n${formatRecognitionPreviewText(allItems, t)}`, trace }]);
+    setMessages((m) => [...m, { role: "assistant", text: withGate(`${finalAction}\n\n${formatRecognitionPreviewText(allItems, t)}`), trace }]);
   }
 
   async function runImport(selected: ParsedItem[]) {
@@ -729,7 +817,7 @@ export function AIPanel({
     importingRef.current = true;
     setLoading(true);
     try {
-      const result = await importItems(selected);
+      const result = await importItems(selected, lastGateRef.current);
       const createdAccounts = Array.isArray(result.createdAccounts) ? result.createdAccounts : [];
       const accountText = createdAccounts.length
         ? t("aiPanel.autoCreatedAccounts", { names: createdAccounts.map((account: any) => `${account.institutionName ? `${account.institutionName}·` : ""}${account.name}`).join("、") })
@@ -863,7 +951,7 @@ export function AIPanel({
 
       if (parsed.items) {
         const withSkills = applySkills(parsed.items, text);
-        presentImportItems(withSkills.map(normalizeItemForImport), parsed.trace, "ai", true, parsed.directImport !== false);
+        presentImportItems(withSkills.map(normalizeItemForImport), parsed.trace, "ai", true, parsed.directImport !== false, parsed.gate);
       } else if (parsed.operation) {
         setMessages((m) => [...m, { role: "assistant", text: t("aiPanel.executedOp", { operation: parsed.operation }), trace: parsed.trace }]);
         dispatchFinanceDataChanged({ reason: "ai-operation" });
@@ -885,7 +973,7 @@ export function AIPanel({
       });
       const parsed = await parseStatement({ imageDataUrl });
       if (parsed.items) {
-        presentImportItems(parsed.items.map(normalizeItemForImport), parsed.trace, "img", true, parsed.directImport !== false);
+        presentImportItems(parsed.items.map(normalizeItemForImport), parsed.trace, "img", true, parsed.directImport !== false, parsed.gate);
       }
     } catch (e: any) {
       setMessages((m) => [...m, { role: "assistant", text: t("aiPanel.recognizeFailed", { message: e.message }) }]);
@@ -2249,9 +2337,12 @@ export function AIPanel({
             <div className="space-y-2">
               {importConfirmDialog.items.map((it) => {
                 const selected = importConfirmDialog.selectedKeys.has(it.key);
+                const gateReasons = it.gate && it.gate.verdict !== "pass" ? it.gate.reasons : [];
                 return (
                   <label key={it.key} className={`block rounded-xl border p-3 text-xs ${
-                    selected ? "border-accent-green/30 bg-accent-green/5" : "border-foreground/10 bg-background/40"
+                    gateReasons.length > 0
+                      ? "border-red-300 bg-red-50/60"
+                      : selected ? "border-accent-green/30 bg-accent-green/5" : "border-foreground/10 bg-background/40"
                   }`}>
                     <div className="flex items-start gap-2">
                       <input type="checkbox" checked={selected} onChange={() => toggleImportItem(it.key)} className="mt-1" />
@@ -2268,6 +2359,12 @@ export function AIPanel({
                         </div>
                         {!it.ready && it.missingFields.length > 0 && (
                           <div className="text-[10px] text-red-500">{t("aiPanel.missing", { fields: it.missingFields.join("、") })}</div>
+                        )}
+                        {gateReasons.length > 0 && (
+                          <div className="text-[10px] font-bold text-red-600">
+                            {gateReasons.map((r) => gateReasonLabel(r, t)).join("；")}
+                            {it.gate?.rechecked ? t("aiPanel.gate.rechecked") : ""}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -2490,9 +2587,12 @@ export function AIPanel({
                 </div>
                 {importConfirmDialog.items.map((it) => {
                   const selected = importConfirmDialog.selectedKeys.has(it.key);
+                  const gateReasons = it.gate && it.gate.verdict !== "pass" ? it.gate.reasons : [];
                   return (
                     <div key={it.key} className={`p-3 rounded-lg border text-[11px] flex items-start gap-3 transition-all ${
-                      selected ? "bg-surface-white border-foreground/10 text-foreground" : "bg-background/50 border-foreground/5 text-foreground/40"
+                      gateReasons.length > 0
+                        ? "bg-red-50/60 border-red-300 text-foreground"
+                        : selected ? "bg-surface-white border-foreground/10 text-foreground" : "bg-background/50 border-foreground/5 text-foreground/40"
                     }`}>
                       <button onClick={() => toggleImportItem(it.key)} className={`mt-0.5 w-4 h-4 rounded border-2 flex items-center justify-center shrink-0 transition-all ${
                         selected ? "bg-accent-green border-accent-green text-background" : "border-foreground/20"
@@ -2509,6 +2609,12 @@ export function AIPanel({
                         <div className="mt-1 truncate text-foreground/50">{it.item.postedAt ?? it.item.date ?? t("aiPanel.noDate")} · {it.item.institution ?? it.item.counterparty ?? ""} · {it.item.category ?? "-"}</div>
                         {!it.ready && it.missingFields.length > 0 && (
                           <div className="mt-1 text-[9px] text-red-400/80">{t("aiPanel.missing", { fields: it.missingFields.join("、") })}</div>
+                        )}
+                        {gateReasons.length > 0 && (
+                          <div className="mt-1 text-[9px] font-bold text-red-600">
+                            {gateReasons.map((r) => gateReasonLabel(r, t)).join("；")}
+                            {it.gate?.rechecked ? t("aiPanel.gate.rechecked") : ""}
+                          </div>
                         )}
                       </div>
                     </div>

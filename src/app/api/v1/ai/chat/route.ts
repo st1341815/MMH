@@ -18,6 +18,17 @@ import {
 import { normalizeAiApiMode } from "@/lib/ai/config";
 // [FORK] 本地 OCR：图片先转文字，再交给大模型补充识别
 import { ocrImageDataUrl, buildOcrPromptBlock } from "@/lib/ocr/client";
+// [FORK] 证据闸门：把模型输出拿回 OCR 原文对账，并对可疑行做局部重读
+import { getGateConfig, gateEnabled } from "@/lib/ai/gate-config";
+import {
+  applyGateMode,
+  finalizeGateReport,
+  pickRecheckTargets,
+  runEvidenceGate,
+  type GateReport,
+} from "@/lib/ai/evidence";
+import { recheckGates } from "@/lib/ai/recheck";
+import { recordIngestEvidence, slimGatesForAudit } from "@/lib/ai/evidence-audit";
 import { buildResponsesRequestBody, extractResponsesText, type ChatContentPart } from "@/lib/ai/responses";
 import {
   AiTransportError,
@@ -1145,7 +1156,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, code: "INVALID_REQUEST", error: "参数格式不正确" }, { status: 400, headers: corsHeaders() });
   }
 
-  const { text, imageDataUrl, fundContext } = parse.data;
+  const { text, imageDataUrl, fundContext, accountName: requestAccountName } = parse.data;
   const baseUrl = (parse.data.baseUrl ?? "").trim();
   const apiKey = (parse.data.apiKey ?? "").trim();
   const modelName = (parse.data.modelName ?? "").trim();
@@ -1814,10 +1825,55 @@ export async function POST(req: Request) {
     const parsedOut = parseItems(rawContent, now, text ?? "");
     const items = await enrichPreviewAccountNames(await enrichItems(parsedOut.items), hidFilter, accountId);
     const isBill = isBillStatement(text ?? "");
+
+    // ── [FORK] 证据闸门 ──
+    // 图片路径下才有 OCR 行级数据，也才需要闸门；纯文本路径 ocrResult 为 null，
+    // 闸门自动 applied=false，行为与改造前完全一致。
+    const gateCfg = getGateConfig();
+    // hintText 里除了用户这轮说的话，还要带上前端选中的账户名：
+    // 账户名里的卡尾/机构是用户提供的上下文，OCR 里没有它们不是幻觉。
+    const gateHintText = [text ?? "", requestAccountName ?? ""].filter((s) => s.trim().length > 0).join(" ");
+    let gateReport = runEvidenceGate(items, ocrResult, gateCfg, { hintText: gateHintText });
+    const gateElapsedMs: { recheck: number } = { recheck: 0 };
+
+    if (gateEnabled(gateCfg) && gateReport.applied && imageDataUrl) {
+      // 没有 rawText 的条目无法定位裁剪框，重读只会空转一次，先排除
+      const targets = pickRecheckTargets(gateReport.items, gateCfg)
+        .filter((g) => (items[g.index]?.rawText ?? "").trim().length > 0);
+      if (targets.length > 0) {
+        const t0 = Date.now();
+        const outcomes = await recheckGates({
+          gates: targets,
+          items,
+          ocr: ocrResult!,
+          imageDataUrl,
+          cfg: gateCfg,
+        });
+        gateElapsedMs.recheck = Date.now() - t0;
+        if (outcomes.length > 0) {
+          const byIndex = new Map(outcomes.map((o) => [o.index, o.gate]));
+          const merged = gateReport.items.map((g) => byIndex.get(g.index) ?? g);
+          gateReport = finalizeGateReport(merged, items, ocrResult!, gateCfg);
+        }
+      }
+    }
+
+    const gatedGates = applyGateMode(gateReport.items, gateCfg.mode);
+    // enforce 模式下，只要有一条"本该被拒绝"，就整体降级为人工确认。
+    // 只拦单条会造成"同一张截图导入一半"，那比全拦更糟。
+    const gateBlocked = gateCfg.mode === "enforce" && gatedGates.some((g) => g.wouldReject);
+
     // 与上面两处规则分支同一口径：解析层判定「需要人工确认」时必须一起参与，
     // 否则这里重算成 true 会把逐行切分/账单类结果重新放回自动入库。
     const directImport = parsedOut.directImport && items.every(isReadyForImport);
-    const finalDirectImport = !isBill && directImport;
+    const finalDirectImport = !isBill && directImport && !gateBlocked;
+
+    const gatePayload: GateReport = {
+      ...gateReport,
+      items: gatedGates,
+      modelName,
+      latencyMs: Date.now() - startMs,
+    };
 
     const duplicates: Array<{ existingEntryId: string; existingTransactionId: string; overlapStart: Date; overlapEnd: Date }> = [];
 
@@ -1827,6 +1883,14 @@ export async function POST(req: Request) {
       isBill ? "账单类文本：需人工确认后再导入" : "",
       billHeaderCtx ? `账单头部预识别：${billHeaderCtx}` : "",
       txCtx ? `预抽取交易行：${pre.txLines.length} 条` : "",
+      gateReport.applied
+        ? `证据闸门(${gateCfg.mode})：${gatePayload.rejectCount} 条拒绝 / ${gatePayload.warnCount} 条待核` +
+          (gateElapsedMs.recheck > 0 ? `，局部重读 ${gateElapsedMs.recheck}ms` : "") +
+          (gateBlocked ? " → 已阻断自动入库" : "")
+        : "",
+      gateReport.applied && gateReport.coverage.suspectIncomplete
+        ? `覆盖告警：原文疑似 ${gateReport.coverage.candidateRows} 行交易，仅提取 ${items.length} 条`
+        : "",
       `耗时 ${Date.now() - startMs}ms`,
     ].filter(Boolean);
 
@@ -1834,6 +1898,9 @@ export async function POST(req: Request) {
       ok: true,
       items,
       directImport: finalDirectImport,
+      // 证据闸门结果：前端按 index 对应到 items，用于标红与导入时回传审计。
+      // 只有真正跑过闸门（有 OCR 行级数据）才下发，纯文本路径不塞空壳。
+      gate: gatePayload.applied ? gatePayload : undefined,
       duplicates: duplicates.length > 0 ? duplicates : undefined,
       billHeader: isBill && pre.header.statementDate ? {
         statementDate: pre.header.statementDate,
@@ -1860,6 +1927,26 @@ export async function POST(req: Request) {
       latencyMs: Date.now() - startMs,
       success: true,
     });
+
+    // [FORK] 识别态审计：只记闸门本身，不记 OCR 全文（原文在 distillLog 里）。
+    // 这条记录是「误报率」的唯一来源——闸门默认 warn 不拦，靠它判断能不能升 enforce。
+    if (gateReport.applied) {
+      void recordIngestEvidence({
+        stage: "chat",
+        householdId,
+        gateMode: gateCfg.mode,
+        verdict: gatePayload.rejectCount > 0 ? "reject" : gatePayload.warnCount > 0 ? "warn" : "pass",
+        itemCount: items.length,
+        rejectCount: gatePayload.rejectCount,
+        warnCount: gatePayload.warnCount,
+        blocked: gateBlocked,
+        candidateRows: gateReport.coverage.candidateRows,
+        extractedRows: items.length,
+        items: slimGatesForAudit(gatePayload.items),
+        modelName,
+        latencyMs: Date.now() - startMs,
+      });
+    }
 
     return NextResponse.json(result, { headers: corsHeaders() });
   } catch (e) {

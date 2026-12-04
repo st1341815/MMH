@@ -30,6 +30,7 @@
     "check:ai-ledger-parse": "tsx scripts/verify-ai-ledger-parse.ts",
     "check:csv-import": "tsx scripts/verify-csv-import-encoding.ts",
     "check:ai-write": "node scripts/check-ai-write-parity.cjs",
+    "check:ocr-gate": "tsx scripts/verify-ocr-gate.ts",
     "check:recognizer": "tsx scripts/verify-statement-recognizers.ts",
     "check:wechat-transfer-guard": "tsx scripts/verify-wechat-transfer-guard.ts",
     "check:backup": "node scripts/verify-backup-completeness.cjs && node scripts/check-backup-coverage.cjs && node scripts/check-restore-field-coverage.cjs && node scripts/check-backup-package.cjs && tsx scripts/verify-backup-package.ts && tsx scripts/verify-backup-inspect-budget.ts && tsx scripts/verify-backup-entry-guards.ts",

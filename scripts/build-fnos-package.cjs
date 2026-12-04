@@ -3726,6 +3726,36 @@ const MIGRATIONS = [
       addColumnIfMissing(db, "HouseholdPreference", "sidebarMoneyFundWalletsAsInvestments", "BOOLEAN NOT NULL DEFAULT 0");
     },
   },
+  {
+    // 2026-12-04 AI 识别证据审计表。与 prisma/migrations/20261204_add_ai_ingest_evidence
+    // 同义。纯新增表，不改任何已有列；写失败只 warn，不影响记账主流程。
+    version: "20261204_add_ai_ingest_evidence",
+    description: "Add AiIngestEvidence audit table",
+    apply(db) {
+      db.exec(\`CREATE TABLE IF NOT EXISTS "AiIngestEvidence" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        "householdId" TEXT,
+        "stage" TEXT NOT NULL,
+        "gateMode" TEXT NOT NULL DEFAULT 'warn',
+        "verdict" TEXT NOT NULL,
+        "itemCount" INTEGER NOT NULL DEFAULT 0,
+        "rejectCount" INTEGER NOT NULL DEFAULT 0,
+        "warnCount" INTEGER NOT NULL DEFAULT 0,
+        "blocked" BOOLEAN NOT NULL DEFAULT 0,
+        "candidateRows" INTEGER,
+        "extractedRows" INTEGER,
+        "items" TEXT,
+        "importedCount" INTEGER,
+        "overrodeWarnings" BOOLEAN NOT NULL DEFAULT 0,
+        "modelName" TEXT,
+        "latencyMs" INTEGER
+      )\`);
+      db.exec(\`CREATE INDEX IF NOT EXISTS "AiIngestEvidence_createdAt_idx" ON "AiIngestEvidence"("createdAt")\`);
+      db.exec(\`CREATE INDEX IF NOT EXISTS "AiIngestEvidence_householdId_createdAt_idx" ON "AiIngestEvidence"("householdId","createdAt")\`);
+      db.exec(\`CREATE INDEX IF NOT EXISTS "AiIngestEvidence_verdict_idx" ON "AiIngestEvidence"("verdict")\`);
+    },
+  },
 ];
 
 // 到期日「周年 − 1 天」→ 周年；返回 null 表示不是旧口径。
