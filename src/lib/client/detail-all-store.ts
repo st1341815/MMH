@@ -2,6 +2,7 @@
 
 import { isAbortError, loadAllDetailEntries } from "@/lib/client/detail-all-entries";
 import { todayDateBusinessYmd } from "@/lib/date-utils";
+import { recalculateLoadedRunningBalancesFromSnapshot } from "@/lib/detail-running-balance";
 
 /**
  * 「全部」视图的分块加载任务仓库（模块级，跟组件生命周期解耦）。
@@ -16,7 +17,9 @@ import { todayDateBusinessYmd } from "@/lib/date-utils";
  * - 同一 key 的在途任务永远不会并发启动第二份。
  *
  * 数据时效：`finance:changed` 里显式 `invalidateDetailAll()`；另外 TTL 兜底
- * 后台任务 / 其它设备的写入（它们不会触发本端事件）。
+ * 后台任务 / 其它设备的写入（它们不会触发本端事件）。TTL 与容量淘汰都只作用于
+ * **没人看着**的缓存：视图挂载期间用 `pinDetailAll` 钉住的 key 不过期、不淘汰
+ * （用户 2026-11-30 裁定：只要页面还开着就永不失效）。
  */
 export type DetailAllSnapshot<T> = {
   entries: T[];
@@ -49,11 +52,21 @@ type Job<T> = {
 };
 
 const TTL_MS = 10 * 60 * 1000;
-/** 最多留几个已完成账户的整份明细，避免切账户切出几百 MB。 */
+/**
+ * 已完成明细最多留几份，避免切账户切出几百 MB。
+ * 未筛的整份（key 不带 `:f:`）与筛选派生桶各算一份额度：见 `pruneCache`。
+ */
 const MAX_CACHED_JOBS = 3;
 
 const jobs = new Map<string, Job<unknown>>();
 const listeners = new Map<string, Set<Listener<unknown>>>();
+type OptimisticCachePatch = {
+  key: string;
+  applied: unknown;
+  previous: unknown;
+  stale: boolean;
+};
+const optimisticPatches = new Map<string, OptimisticCachePatch[]>();
 
 /**
  * 「缓存是否可用」的变更通知。
@@ -150,6 +163,43 @@ export function detailRangeCovers(loaded: string | undefined, wanted: string | u
 }
 
 /**
+ * 页面还开着就一直用的 key（引用计数）。
+ *
+ * TTL / 容量淘汰是为「没人看着」的时候兜底的：其它设备写入、切了几十个账户。
+ * 但用户正看着这道明细时，整份被过期 / 被挤掉，下一次取消筛选就得从第 1 页重拉
+ * 几万行 —— 正是「取个筛选怎么又在加载全部 N 条」。所以只要视图还挂着，就钉住它
+ * 用到的那几个 key：不过期、也不参与淘汰。本地写入仍走 `finance:changed` 正常作废。
+ */
+const pinnedCacheKeys = new Map<string, number>();
+
+/** 钉住一个 key（可重入，返回解钉函数）。组件挂载时调用，卸载时解钉。 */
+export function pinDetailAll(key: string) {
+  pinnedCacheKeys.set(key, (pinnedCacheKeys.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (pinnedCacheKeys.get(key) ?? 1) - 1;
+    if (next <= 0) pinnedCacheKeys.delete(key);
+    else pinnedCacheKeys.set(key, next);
+  };
+}
+
+function isPinned(key: string) {
+  return pinnedCacheKeys.has(key);
+}
+
+/**
+ * 这份已完成的结果是不是该被当成「没有」：过期，且没有页面在钉住它。
+ *
+ * 过期只影响复用与淘汰，不影响正在显示的表格 —— 调用方各自决定过期后怎么取数。
+ */
+export function detailAllCacheExpired(key: string, finishedAt: number, now = Date.now()) {
+  if (isPinned(key)) return false;
+  return now - finishedAt > TTL_MS;
+}
+
+/**
  * 某个 key 的整份明细是不是已经到齐、且覆盖当前窗口（渲染期只读）。
  *
  * 与 `ensureDetailAll` 的复用判断同一口径：没完成、已过期、窗口比缓存更宽都不算
@@ -158,7 +208,8 @@ export function detailRangeCovers(loaded: string | undefined, wanted: string | u
  */
 export function isDetailAllReady(key: string, range?: string): boolean {
   const job = jobs.get(key);
-  if (!job || !job.done || Date.now() - job.finishedAt > TTL_MS) return false;
+  if (!job || !job.done) return false;
+  if (detailAllCacheExpired(key, job.finishedAt)) return false;
   return detailRangeCovers(job.range, range);
 }
 
@@ -200,7 +251,7 @@ function emit<T>(key: string, job: Job<T>) {
 export function peekDetailAll<T>(key: string): DetailAllSnapshot<T> | null {
   const job = jobs.get(key) as Job<T> | undefined;
   if (!job) return null;
-  if (job.done && Date.now() - job.finishedAt > TTL_MS) {
+  if (job.done && detailAllCacheExpired(key, job.finishedAt)) {
     jobs.delete(key);
     staleSnapshots.delete(key);
     notifyCacheAvailabilityChanged();
@@ -237,12 +288,31 @@ export function subscribeDetailAll<T>(key: string, listener: Listener<T>) {
   };
 }
 
+/**
+ * 淘汰已完成的任务：**先动筛选派生桶，别挤掉未筛的整份**。
+ *
+ * 未筛的整份（key 不带 `:f:`）是视图的基础数据 —— 取消筛选、切回按页、漏斗备料全靠它。
+ * 以前所有 key 放在一个池子里按 `finishedAt` 淘汰，勾几次筛选就能把基础那份挤出去，
+ * 用户一取消筛选又看到「正在加载全部 N 条」。现在两组各有一份额度，派生桶只在自己
+ * 的额度内互相淘汰。
+ */
 function pruneCache() {
-  const settled = [...jobs.entries()].filter(([, job]) => job.done);
-  if (settled.length <= MAX_CACHED_JOBS) return;
-  settled.sort((a, b) => a[1].finishedAt - b[1].finishedAt);
-  settled.slice(0, settled.length - MAX_CACHED_JOBS).forEach(([key]) => jobs.delete(key));
-  notifyCacheAvailabilityChanged();
+  // 钉住的 key 是用户正看着的，淘汰它等于让下一次筛选变化重拉整份。
+  const settled = [...jobs.entries()].filter(([key, job]) => job.done && !isPinned(key));
+  const groups: Array<[Array<[string, Job<unknown>]>, number]> = [
+    [settled.filter(([key]) => key.includes(":f:")), MAX_CACHED_JOBS],
+    [settled.filter(([key]) => !key.includes(":f:")), MAX_CACHED_JOBS],
+  ];
+  let changed = false;
+  for (const [group, limit] of groups) {
+    if (group.length <= limit) continue;
+    group.sort((a, b) => a[1].finishedAt - b[1].finishedAt);
+    group.slice(0, group.length - limit).forEach(([key]) => {
+      jobs.delete(key);
+      changed = true;
+    });
+  }
+  if (changed) notifyCacheAvailabilityChanged();
 }
 
 /**
@@ -262,7 +332,7 @@ export function ensureDetailAll<T>(options: {
   // 已加载的范围覆盖当前请求的范围 → 直接复用，缩小窗口不会重新拉数据。
   if (
     existing
-    && (!existing.done || Date.now() - existing.finishedAt < TTL_MS)
+    && (!existing.done || !detailAllCacheExpired(options.key, existing.finishedAt))
     && detailRangeCovers(existing.range, options.range)
     && (existing.filtersKey ?? "") === filtersKey
   ) {
@@ -399,12 +469,93 @@ export function patchDetailAllRowFields(
   if (stale) stale.entries = apply(stale.entries);
 }
 
+/**
+ * Apply a reversible row patch to every cached scope containing the entry.
+ * This is used only while a text-only edit is being persisted; the caller
+ * commits on success or rolls the exact rows back on failure.
+ */
+export function beginOptimisticDetailRowPatch(
+  entryId: string,
+  patch: Record<string, unknown>,
+  balanceContext?: { accountId: string; accountKind?: string | null; todayKey?: string },
+): string {
+  const transactionId = `detail-edit-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const changes: OptimisticCachePatch[] = [];
+  const apply = (key: string, entries: unknown[], stale: boolean) => {
+    if (patch.amount !== undefined && (
+      stale
+      || key.includes(":f:")
+      || key.includes(":hide")
+    )) return entries;
+    const patched = entries.map((entry) => {
+      const row = entry as { id?: unknown } | null;
+      if (!row || row.id !== entryId) return entry;
+      return { ...(entry as Record<string, unknown>), ...patch };
+    });
+    const isBalanceScope = !!balanceContext
+      && (key === balanceContext.accountId || key.startsWith(`${balanceContext.accountId}:`));
+    const next = !stale && patch.amount !== undefined && balanceContext && isBalanceScope
+      ? recalculateLoadedRunningBalancesFromSnapshot(
+          patched as Parameters<typeof recalculateLoadedRunningBalancesFromSnapshot>[0],
+          balanceContext.accountId,
+          balanceContext.accountKind,
+          balanceContext.todayKey,
+          entries as Parameters<typeof recalculateLoadedRunningBalancesFromSnapshot>[0],
+        ) ?? patched
+      : patched;
+    for (let index = 0; index < entries.length; index += 1) {
+      if (next[index] !== entries[index]) {
+        changes.push({ key, applied: next[index], previous: entries[index], stale });
+      }
+    }
+    return next;
+  };
+
+  for (const [key, job] of jobs) {
+    if (job.entries.length > 0) job.entries = apply(key, job.entries, false) as typeof job.entries;
+  }
+  for (const [key, snapshot] of staleSnapshots) {
+    if (snapshot.entries.length > 0) snapshot.entries = apply(key, snapshot.entries, true);
+  }
+  optimisticPatches.set(transactionId, changes);
+  for (const key of new Set(changes.filter((change) => !change.stale).map((change) => change.key))) {
+    const job = jobs.get(key);
+    if (job) emit(key, job);
+  }
+  return transactionId;
+}
+
+export function finishOptimisticDetailRowPatch(transactionId: string, rollback: boolean) {
+  const changes = optimisticPatches.get(transactionId);
+  if (!changes) return;
+  optimisticPatches.delete(transactionId);
+  if (!rollback) return;
+
+  const changedKeys = new Set<string>();
+  for (const change of changes) {
+    const entries = change.stale
+      ? staleSnapshots.get(change.key)?.entries
+      : jobs.get(change.key)?.entries;
+    if (!entries) continue;
+    const index = entries.indexOf(change.applied);
+    if (index < 0) continue;
+    entries[index] = change.previous;
+    if (!change.stale) changedKeys.add(change.key);
+  }
+  for (const key of changedKeys) {
+    const job = jobs.get(key);
+    if (job) emit(key, job);
+  }
+}
+
 /** 结构变化事件带来的行标识：用来修正兜底数据，避免删掉的行复活、新增的行被遮住。 */
 export type CacheChangeOptions = {
   /** 本次事件涉及的行（新增 / 修改 / 删除都在内）。 */
   entryIds?: readonly string[];
   /** 本次事件删掉的行。 */
   deletedEntryIds?: readonly string[];
+  /** 同时作废这些作用域下按列筛选、显示口径派生出的缓存。 */
+  includeVariants?: boolean;
 };
 
 type EntryIdLike = { id?: unknown };
@@ -424,6 +575,13 @@ type EntryIdLike = { id?: unknown };
 function reconcileStale(key: string, options?: CacheChangeOptions) {
   const stale = staleSnapshots.get(key);
   if (!stale) return;
+  const touched = options?.entryIds ?? [];
+  // A modified row can leave a saved filter result (e.g. investment -> transfer).
+  // Keeping that stale filtered snapshot would keep showing the row until reload finishes.
+  if (options?.includeVariants && key.includes(":f:") && touched.length > 0) {
+    staleSnapshots.delete(key);
+    return;
+  }
   const deleted = new Set(options?.deletedEntryIds ?? []);
   if (deleted.size > 0) {
     const before = stale.entries.length;
@@ -437,16 +595,36 @@ function reconcileStale(key: string, options?: CacheChangeOptions) {
       return;
     }
   }
-  const touched = options?.entryIds ?? [];
   if (touched.length === 0) return;
   const known = new Set((stale.entries as EntryIdLike[]).map((entry) => String(entry?.id ?? "")));
   if (touched.some((id) => !known.has(id))) staleSnapshots.delete(key);
 }
 
+export function expandDetailAllCacheKeys(
+  roots: readonly string[],
+  availableKeys: Iterable<string>,
+  includeVariants = false,
+) {
+  const expanded = new Set(roots);
+  if (!includeVariants) return expanded;
+  for (const key of availableKeys) {
+    if (roots.some((root) => key.startsWith(`${root}:`))) expanded.add(key);
+  }
+  return expanded;
+}
+
+function affectedKeysOf(roots: readonly string[], includeVariants: boolean) {
+  return expandDetailAllCacheKeys(
+    roots,
+    [...jobs.keys(), ...staleSnapshots.keys()],
+    includeVariants,
+  );
+}
+
 export function dropDetailAllCache(keys?: readonly string[], options?: CacheChangeOptions) {
   // 不传 keys = 影响域未知的全局事件，按全部作废；传了就只动这些账户视图，
   // 别因为 A 账户记了一笔就把 B 账户几万行的整份缓存也丢掉。
-  const affected = keys?.length ? new Set(keys) : null;
+  const affected = keys?.length ? affectedKeysOf(keys, options?.includeVariants === true) : null;
   let changed = false;
   [...jobs.entries()].forEach(([key, job]) => {
     if (affected && !affected.has(key)) return;
@@ -462,7 +640,7 @@ export function dropDetailAllCache(keys?: readonly string[], options?: CacheChan
 
 /** 大范围改写：中止受影响视图的在途任务并丢掉它们的缓存，其它视图照旧。 */
 export function invalidateDetailAll(keys?: readonly string[], options?: CacheChangeOptions) {
-  const affected = keys?.length ? new Set(keys) : null;
+  const affected = keys?.length ? affectedKeysOf(keys, options?.includeVariants === true) : null;
   const selected = [...jobs.entries()].filter(([key]) => !affected || affected.has(key));
   selected.forEach(([key, job]) => {
     rememberStale(job);
@@ -472,4 +650,24 @@ export function invalidateDetailAll(keys?: readonly string[], options?: CacheCha
   (affected ? [...affected] : [...staleSnapshots.keys()]).forEach((key) => reconcileStale(key, options));
   if (selected.length === 0) return;
   notifyCacheAvailabilityChanged();
+}
+
+export function dropDetailAllCacheVariants(keys?: readonly string[]) {
+  const roots = keys?.length ? keys : null;
+  let changed = false;
+  for (const [key, job] of [...jobs]) {
+    if (!key.includes(":")) continue;
+    if (roots && !roots.some((root) => key.startsWith(`${root}:`))) continue;
+    job.controller.abort();
+    jobs.delete(key);
+    staleSnapshots.delete(key);
+    changed = true;
+  }
+  for (const key of [...staleSnapshots.keys()]) {
+    if (!key.includes(":")) continue;
+    if (roots && !roots.some((root) => key.startsWith(`${root}:`))) continue;
+    staleSnapshots.delete(key);
+    changed = true;
+  }
+  if (changed) notifyCacheAvailabilityChanged();
 }
