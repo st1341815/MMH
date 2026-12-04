@@ -1,53 +1,57 @@
 # MMH Memo Gateway — M1~M3
 
-给自建安卓记账 App 用的接入层。**不修改 MMH 任何代码、不碰 MMH 设置页**，独立进程跑在 **7776**。
+给自建安卓记账 App 用的接入层。跑在 **7776**，是 MMH compose 里的一个容器。
 
 ---
 
-## 日常管理：服务器上跑命令
+## 日常管理：在 MMH 里点几下
 
-管理功能**不在网页上**。7776 要对外反代给手机用，在这条链路上开管理入口
-等于把账本管理面暴露到公网。命令只能在服务器本地执行，攻击者得先拿到 SSH。
+MMH → 设置 → **手机网关**：
+
+- 顶部是手机 App 要填的地址
+- 下面列出所有客户端 Key：名称 / 权限 / 指纹 / 最后使用 / 状态
+- **生成 Key**：填个设备名、选只读或读写 → 明文只显示一次 → 复制进手机
+- **吊销**：立即失效；对已吊销的再点一次是彻底删除
+
+请求链路：浏览器 → `POST /api/v1/settings/gateway/keys`（MMH 校验管理员会话）
+→ MMH 服务端带 `X-Gateway-Admin-Token` → `http://gateway:7776/admin/v1/*`。
+
+令牌只存在于 MMH 容器的环境变量 `MMH_GATEWAY_ADMIN_TOKEN` 和网关的
+`config.json` 里，浏览器拿不到；`/admin/v1/*` 也不在任何反代规则里。
+
+### 命令行兜底
+
+调试或救急时，直接进容器：
 
 ```bash
-cd /vol1/@appshare/octop-native/data/.octop/agents/ZJRYZS/generated/mmh-memo/gateway
-
-python3 gw.py key add --name pixel8 --scope write   # 签发，明文只显示一次
-python3 gw.py key list                              # 列表：指纹 / 权限 / 最后使用 / 状态
-python3 gw.py key revoke --name pixel8              # 吊销，秒级生效
-python3 gw.py key revoke --name pixel8 --purge      # 直接删记录
-python3 gw.py check                                 # 自检：配置 + 文件权限 + MMH 探活
+docker exec mmh-gateway python3 /app/gw.py -c /data/config.json key list
+docker exec mmh-gateway python3 /app/gw.py -c /data/config.json key add --name pixel8 --scope write
+docker exec mmh-gateway python3 /app/gw.py -c /data/config.json key revoke --name pixel8
+docker exec mmh-gateway python3 /app/gw.py -c /data/config.json check
 ```
 
-| 命令 | 作用 |
-|---|---|
-| `key add --name <名称> --scope read\|write` | 签发新 Key，明文只打印一次 |
-| `key list` | 列出所有 Key，不含明文 |
-| `key revoke --name <名称>` | 标记吊销，记录保留 |
-| `key revoke --name <名称> --purge` | 直接删除记录 |
-| `check` | 配置、文件权限、MMH 连通性 |
-
-`-c config.json` 可省略（默认值），换配置文件时才需要显式指定。
 吊销**秒级生效**：进程按 mtime 热加载 `keys.json`，不用重启。
+
+### 部署形态
+
+compose 里的一个容器，用官方 `python:3.11-alpine` 挂载代码 —— 不建镜像，
+因为 gw.py 零依赖，改完 `docker compose restart gateway` 就生效。
+
+| 路径（宿主） | 容器内 | 内容 |
+|---|---|---|
+| `./gateway/gw.py` | `/app`（只读） | 代码 |
+| `./gateway-data/config.json` | `/data/config.json` | 配置：MMH 地址、MMH Access Key、admin_token |
+| `./gateway-data/keys.json` | `/data/keys.json` | 客户端 Key 哈希表（不含明文） |
+| `./gateway-data/audit.jsonl` | `/data/audit.jsonl` | 请求审计 |
 
 ### 端口
 
-| 端口 | 监听 | 内容 |
-|---|---|---|
-| 7776 | `0.0.0.0` | 只有 `/gw/v1/*`，手机 App 用 |
-| 7777 | `0.0.0.0` | MMH 本体（上游，网关转发目标） |
+| 端口 | 内容 |
+|---|---|
+| 7776 | `/gw/v1/*` 手机 App 用；`/admin/v1/*` 需令牌，只给 MMH 服务端 |
+| 7777 | MMH 本体（上游，容器内用 `app:7777`） |
 
-反代（Lucky）的目标是 `127.0.0.1:7776`。7776 上没有任何管理路径 ——
-访问 `7776/admin` 得到的是和随便编个路径一样的 404，连「这台机器有网关」都不暴露。
-
-审计日志 `audit.jsonl` 只记 Key 名称、路径与状态码，**不记明文、不记账目内容**。
-
-### 服务
-
-```bash
-sudo systemctl status mmh-gateway
-sudo systemctl restart mmh-gateway
-```
+审计日志只记 Key 名称、路径与状态码，**不记明文、不记账目内容**。
 
 ---
 
