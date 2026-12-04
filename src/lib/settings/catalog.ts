@@ -183,6 +183,8 @@ const SETTINGS_ITEM_LABEL_KEYS: Record<string, string> = {
   // [FORK] 操作日志
   "operation-logs": "settings.operationLogs",
   "system-update": "settings.systemUpdate",
+  // [FORK] 手机网关管理台入口
+  gateway: "settings.gateway",
   feedback: "settings.feedback",
   sponsor: "settings.sponsor",
 };
@@ -212,6 +214,8 @@ const SETTINGS_ITEM_DESCRIPTION_KEYS: Record<string, string> = {
   // [FORK] 操作日志
   "operation-logs": "settings.item.operation-logs.desc",
   "system-update": "settings.item.system-update.desc",
+  // [FORK] 手机网关管理台入口
+  gateway: "settings.item.gateway.desc",
   feedback: "settings.item.feedback.desc",
   sponsor: "settings.item.sponsor.desc",
 };

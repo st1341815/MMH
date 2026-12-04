@@ -203,6 +203,14 @@
           "apiRefs": ["/api/v1/settings/operation-logs"]
         },
         {
+          "id": "gateway",
+          "label": "手机网关",
+          "description": "手机 App 接入用的本地网关：连接状态与管理台入口",
+          "icon": "server",
+          "surfaces": ["web"],
+          "webHref": "/settings/gateway"
+        },
+        {
           "id": "system-update",
           "label": "系统更新",
           "description": "Docker、飞牛、群晖等部署形态的版本检查与更新",
