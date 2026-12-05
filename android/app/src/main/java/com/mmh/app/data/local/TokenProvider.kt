@@ -42,7 +42,22 @@ class TokenProvider @Inject constructor(
         val path: String = "",
         val username: String = "",
         val householdId: String = "",
-        val householdName: String = ""
+        val householdName: String = "",
+        // ── Multi-route (LAN-first) support ──
+        // Several entries can describe the SAME server reached by different
+        // addresses: one LAN endpoint (http://192.168.x.x:7777) and one WAN
+        // endpoint (https://example.com). They share a groupKey, and because
+        // MMH's session is a stateless signed cookie (no host, no domain, no
+        // CookieJar on the client side), one login covers both routes — which
+        // is why switching inside a group must never drop the session.
+        //
+        // An empty groupKey means "standalone server": every standalone entry
+        // stays isolated from the others, exactly like before this change.
+        val groupKey: String = "",
+        // "lan" | "wan" | "manual". Only "lan" entries are probed first; the
+        // router falls back to "wan" and never touches "manual" ones.
+        val role: String = "manual",
+        val priority: Int = 0
     ) {
         val serverUrl: String
             get() = if (host.isBlank()) {
@@ -66,7 +81,7 @@ class TokenProvider @Inject constructor(
     )
 
     var isConnectedState by mutableStateOf(
-        getServerUrl().isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        getServerUrl().isNotBlank() && isAuthenticated()
     )
         private set
 
@@ -83,7 +98,7 @@ class TokenProvider @Inject constructor(
 
     fun setHost(host: String) {
         prefs.edit().putString(KEY_HOST, host).apply()
-        isConnectedState = getServerUrl().isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        isConnectedState = getServerUrl().isNotBlank() && isAuthenticated()
         syncCurrentServerProfile()
     }
 
@@ -92,7 +107,7 @@ class TokenProvider @Inject constructor(
 
     fun setPort(port: String) {
         prefs.edit().putString(KEY_PORT, port).apply()
-        isConnectedState = getServerUrl().isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        isConnectedState = getServerUrl().isNotBlank() && isAuthenticated()
         syncCurrentServerProfile()
     }
 
@@ -101,7 +116,7 @@ class TokenProvider @Inject constructor(
 
     fun setPath(path: String) {
         prefs.edit().putString(KEY_PATH, normalizeServerPath(path)).apply()
-        isConnectedState = getServerUrl().isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        isConnectedState = getServerUrl().isNotBlank() && isAuthenticated()
         syncCurrentServerProfile()
     }
 
@@ -163,19 +178,25 @@ class TokenProvider @Inject constructor(
         // Decompose and save as parts
         try {
             val u = java.net.URI(url)
+            // Editing the address by hand invalidates whatever session belonged
+            // to this route group: the new host may be an entirely different
+            // server, so its cookie must not be replayed there.
+            val group = currentGroupKey()
             prefs.edit()
                 .putString(KEY_PROTOCOL, u.scheme + ":")
                 .putString(KEY_HOST, u.host ?: "")
                 .putString(KEY_PORT, if (u.port > 0) u.port.toString() else "")
                 .putString(KEY_PATH, normalizeServerPath(u.path ?: ""))
                 .putString(KEY_USERNAME, "")  // Clear username on server change
+                .putBoolean(authKey(group), false)
                 .putBoolean(KEY_AUTHENTICATED, false)
+                .putString(cookieKey(group), "")
                 .apply()
         } catch (_: Exception) {
             // If URL parsing fails, store as legacy
             prefs.edit().putString(KEY_SERVER_URL, url).apply()
         }
-        isConnectedState = url.isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        isConnectedState = url.isNotBlank() && isAuthenticated()
         syncCurrentServerProfile()
     }
 
@@ -189,14 +210,44 @@ class TokenProvider @Inject constructor(
     }
 
     fun setAuthenticated(authenticated: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTHENTICATED, authenticated).apply()
+        val groupKey = currentGroupKey()
+        prefs.edit()
+            .putBoolean(authKey(groupKey), authenticated)
+            // Mirror into the legacy key so older code paths and migrations
+            // keep seeing a sane value; reads go through the group key first.
+            .putBoolean(KEY_AUTHENTICATED, authenticated)
+            .apply()
         isConnectedState = getServerUrl().isNotBlank() && authenticated
     }
 
-    fun getSessionCookie(): String = prefs.getString(KEY_SESSION_COOKIE, "") ?: ""
+    /** True when the current route group has a live session. */
+    fun isAuthenticated(): Boolean = isAuthenticatedFor(currentGroupKey())
+
+    fun isAuthenticatedFor(groupKey: String): Boolean {
+        if (prefs.contains(authKey(groupKey))) return prefs.getBoolean(authKey(groupKey), false)
+        // No group-scoped record yet (fresh install / pre-upgrade data): fall
+        // back to the legacy single flag, but only for the standalone group.
+        return groupKey.isBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+    }
+
+    /**
+     * Session cookie for the ACTIVE route group.
+     *
+     * Scoped per group on purpose: a standalone server keeps the legacy single
+     * slot (so existing installs carry over untouched), while members of a
+     * shared group read one slot together — that shared slot is what makes a
+     * LAN↔WAN switch stay logged in.
+     */
+    fun getSessionCookie(): String = getSessionCookieFor(currentGroupKey())
+
+    fun getSessionCookieFor(groupKey: String): String {
+        val scoped = prefs.getString(cookieKey(groupKey), "") ?: ""
+        if (scoped.isNotBlank()) return scoped
+        return if (groupKey.isBlank()) prefs.getString(KEY_SESSION_COOKIE, "") ?: "" else ""
+    }
 
     fun setSessionCookie(cookie: String) {
-        prefs.edit().putString(KEY_SESSION_COOKIE, cookie).apply()
+        prefs.edit().putString(cookieKey(currentGroupKey()), cookie).apply()
     }
 
     // ── Household ──
@@ -260,6 +311,7 @@ class TokenProvider @Inject constructor(
     }
 
     fun deleteServerProfile(id: String) {
+        val removed = getProfile(id)
         val remaining = getSavedServers().filterNot { it.id == id }
         val nextActiveId = when {
             remaining.isEmpty() -> ""
@@ -282,6 +334,17 @@ class TokenProvider @Inject constructor(
             isConnectedState = false
         } else {
             remaining.firstOrNull { it.id == nextActiveId }?.let { applyServerProfile(it, keepAuthState = false) }
+        }
+
+        if (removed != null && removed.groupKey.isNotBlank() &&
+            remaining.none { it.groupKey == removed.groupKey }
+        ) {
+            // Last route of the group is gone — drop its scoped credentials so
+            // a group created later cannot inherit them by accident.
+            prefs.edit()
+                .remove(cookieKey(removed.groupKey))
+                .remove(authKey(removed.groupKey))
+                .apply()
         }
     }
 
@@ -309,7 +372,7 @@ class TokenProvider @Inject constructor(
     // ── Connection Status ──
 
     val isConnected: Boolean
-        get() = getServerUrl().isNotBlank() && prefs.getBoolean(KEY_AUTHENTICATED, false)
+        get() = getServerUrl().isNotBlank() && isAuthenticated()
 
     /** Get the base URL (with trailing slash) for Retrofit */
     fun getBaseUrl(): String {
@@ -374,6 +437,10 @@ class TokenProvider @Inject constructor(
             else -> UUID.randomUUID().toString()
         }
 
+        // Route metadata (group/role/priority) is owned by the route editor,
+        // not by the connection fields, so carry it over instead of resetting.
+        val previous = list.firstOrNull { it.id == targetId }
+
         val updatedProfile = SavedServerProfile(
             id = targetId,
             protocol = protocol,
@@ -382,7 +449,10 @@ class TokenProvider @Inject constructor(
             path = path,
             username = username,
             householdId = householdId,
-            householdName = householdName
+            householdName = householdName,
+            groupKey = previous?.groupKey.orEmpty(),
+            role = previous?.role ?: ROLE_MANUAL,
+            priority = previous?.priority ?: 0
         )
 
         val index = list.indexOfFirst { it.id == targetId }
@@ -399,6 +469,14 @@ class TokenProvider @Inject constructor(
     }
 
     private fun applyServerProfile(profile: SavedServerProfile, keepAuthState: Boolean = false) {
+        val targetGroup = profile.groupKey
+        // Switching between two addresses of the SAME server keeps the session
+        // (one stateless cookie covers both). Switching to a different server —
+        // including another standalone entry — must not leak a cookie across.
+        val sameGroup = keepAuthState &&
+            targetGroup.isNotBlank() &&
+            targetGroup == currentGroupKey()
+
         prefs.edit()
             .putString(KEY_ACTIVE_SERVER_ID, profile.id)
             .putString(KEY_PROTOCOL, profile.protocol)
@@ -408,10 +486,133 @@ class TokenProvider @Inject constructor(
             .putString(KEY_USERNAME, profile.username)
             .putString(KEY_HOUSEHOLD_ID, profile.householdId)
             .putString(KEY_HOUSEHOLD_NAME, profile.householdName)
-            .putBoolean(KEY_AUTHENTICATED, if (keepAuthState) prefs.getBoolean(KEY_AUTHENTICATED, false) else false)
-            .putString(KEY_SESSION_COOKIE, if (keepAuthState) getSessionCookie() else "")
             .apply()
-        isConnectedState = getServerUrl().isNotBlank() && if (keepAuthState) prefs.getBoolean(KEY_AUTHENTICATED, false) else false
+
+        if (!sameGroup) {
+            // Cross-server switch: forget this server's credentials. A group
+            // that was logged in earlier keeps its own slot untouched, so
+            // coming back to it does not force a re-login.
+            prefs.edit()
+                .putBoolean(authKey(targetGroup), false)
+                .putString(cookieKey(targetGroup), "")
+                .putBoolean(KEY_AUTHENTICATED, false)
+                .apply()
+        }
+
+        isConnectedState = getServerUrl().isNotBlank() && isAuthenticatedFor(targetGroup)
+    }
+
+    // ── Route groups: one server, several addresses ──
+
+    /** groupKey of the route currently in use. Empty = standalone server. */
+    fun currentGroupKey(): String {
+        val activeId = getActiveServerId()
+        return getSavedServers().firstOrNull { it.id == activeId }?.groupKey.orEmpty()
+    }
+
+    private fun cookieKey(groupKey: String): String =
+        if (groupKey.isBlank()) KEY_SESSION_COOKIE else "$KEY_SESSION_COOKIE$GROUP_SEP$groupKey"
+
+    private fun authKey(groupKey: String): String =
+        if (groupKey.isBlank()) KEY_AUTH_SOLO else "$KEY_AUTHENTICATED$GROUP_SEP$groupKey"
+
+    fun getProfile(id: String): SavedServerProfile? =
+        getSavedServers().firstOrNull { it.id == id }
+
+    fun getActiveProfile(): SavedServerProfile? = getProfile(getActiveServerId())
+
+    fun getGroupProfiles(groupKey: String): List<SavedServerProfile> =
+        if (groupKey.isBlank()) {
+            emptyList()
+        } else {
+            getSavedServers()
+                .filter { it.groupKey == groupKey }
+                .sortedWith(compareBy({ routeOrder(it.role) }, { it.priority }))
+        }
+
+    fun newGroupKey(): String = UUID.randomUUID().toString()
+
+    /**
+     * Declare that [id] belongs to [groupKey] as a [role] route. Passing a blank
+     * groupKey detaches it again (back to a standalone server).
+     *
+     * When a standalone entry joins a group for the first time its session is
+     * copied into the group slot: the user already logged in on this machine,
+     * and declaring "these two addresses are the same server" must not throw
+     * that session away.
+     */
+    fun setRouteGroup(id: String, groupKey: String, role: String = ROLE_MANUAL) {
+        val previous = getProfile(id) ?: return
+        val normalizedGroup = groupKey.trim()
+        val list = getSavedServers().map {
+            if (it.id == id) it.copy(groupKey = normalizedGroup, role = role) else it
+        }
+        saveServerProfiles(list, activeId = getActiveServerId())
+
+        if (previous.groupKey.isBlank() && normalizedGroup.isNotBlank()) {
+            val standaloneCookie = getSessionCookieFor("")
+            if (standaloneCookie.isNotBlank() && getSessionCookieFor(normalizedGroup).isBlank()) {
+                prefs.edit()
+                    .putString(cookieKey(normalizedGroup), standaloneCookie)
+                    .putBoolean(authKey(normalizedGroup), isAuthenticatedFor(""))
+                    .apply()
+            }
+        }
+        if (id == getActiveServerId()) {
+            isConnectedState = getServerUrl().isNotBlank() && isAuthenticatedFor(normalizedGroup)
+        }
+    }
+
+    fun setRouteRole(id: String, role: String) {
+        val list = getSavedServers().map {
+            if (it.id == id) it.copy(role = role) else it
+        }
+        saveServerProfiles(list, activeId = getActiveServerId())
+    }
+
+    /**
+     * Point the app at another address of the server WITHOUT touching
+     * credentials. This is what the auto-router calls, and the reason a
+     * LAN↔WAN switch never shows a login screen: MMH's session is a stateless
+     * signed cookie that carries no host, so the same value is valid on both
+     * endpoints of one server.
+     */
+    @Synchronized
+    fun activateEndpoint(id: String): Boolean {
+        val target = getProfile(id) ?: return false
+        prefs.edit()
+            .putString(KEY_ACTIVE_SERVER_ID, target.id)
+            .putString(KEY_PROTOCOL, target.protocol)
+            .putString(KEY_HOST, target.host)
+            .putString(KEY_PORT, target.port)
+            .putString(KEY_PATH, normalizeServerPath(target.path))
+            .putString(KEY_USERNAME, target.username)
+            .putString(KEY_HOUSEHOLD_ID, target.householdId)
+            .putString(KEY_HOUSEHOLD_NAME, target.householdName)
+            .apply()
+        isConnectedState = getServerUrl().isNotBlank() && isAuthenticatedFor(target.groupKey)
+        return isConnectedState
+    }
+
+    // ── Auto-route preferences ──
+
+    fun isAutoRouteEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_ROUTE, true)
+
+    fun setAutoRouteEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_ROUTE, enabled).apply()
+    }
+
+    /** Endpoint pinned by the user; empty = no lock, the router decides. */
+    fun getManualRouteId(): String = prefs.getString(KEY_MANUAL_ROUTE_ID, "") ?: ""
+
+    fun setManualRouteId(id: String) {
+        prefs.edit().putString(KEY_MANUAL_ROUTE_ID, id.trim()).apply()
+    }
+
+    private fun routeOrder(role: String): Int = when (role) {
+        ROLE_LAN -> 0
+        ROLE_WAN -> 1
+        else -> 2
     }
 
     companion object {
@@ -431,9 +632,20 @@ class TokenProvider @Inject constructor(
         // Auth keys
         private const val KEY_USERNAME = "username"
         private const val KEY_AUTHENTICATED = "authenticated"
+        private const val KEY_AUTH_SOLO = "auth_solo"
         private const val KEY_SESSION_COOKIE = "session_cookie"
         private const val KEY_HOUSEHOLD_ID = "household_id"
         private const val KEY_HOUSEHOLD_NAME = "household_name"
         private const val KEY_COLOR_SCHEME = "color_scheme"
+        // Route grouping keys
+        private const val KEY_AUTO_ROUTE = "auto_route_enabled"
+        private const val KEY_MANUAL_ROUTE_ID = "manual_route_id"
+        // Keeps group-scoped preference names from colliding with the legacy
+        // single-slot keys above ("session_cookie_g_<uuid>").
+        private const val GROUP_SEP = "_g_"
+
+        const val ROLE_LAN = "lan"
+        const val ROLE_WAN = "wan"
+        const val ROLE_MANUAL = "manual"
     }
 }

@@ -29,6 +29,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -53,6 +54,7 @@ import com.mmh.app.ui.overview.OverviewScreen
 import com.mmh.app.ui.regularinvest.RegularInvestListScreen
 import com.mmh.app.ui.property.PropertyAssetsScreen
 import com.mmh.app.ui.settings.ServerSettingsScreen
+import com.mmh.app.data.remote.ConnectionRouter
 import com.mmh.app.ui.settings.SettingsScreen
 import com.mmh.app.ui.stocks.StockHoldingsScreen
 import com.mmh.app.ui.transactions.TransactionFormScreen
@@ -65,6 +67,16 @@ fun MainScreen(
 ) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // Tell the user when the router changes address — silently switching
+    // servers under their feet would look like a bug.
+    LaunchedEffect(Unit) {
+        viewModel.routeEvents.collect { event ->
+            if (event is ConnectionRouter.RouteEvent.Switched) {
+                snackbarHostState.showSnackbar("已切换到${event.label}线路")
+            }
+        }
+    }
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route

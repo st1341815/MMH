@@ -30,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -139,6 +140,92 @@ fun ServerSettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // ── LAN-first routing ──
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "优先使用内网",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "内网连不上时自动切到外网，切换不需要重新登录",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.autoRouteEnabled,
+                            onCheckedChange = { viewModel.setAutoRouteEnabled(it) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when {
+                                uiState.routeChecking -> "正在检测线路…"
+                                uiState.routeOffline -> "离线 · 正在使用缓存数据"
+                                uiState.routeLabel.isNotBlank() -> "当前线路：${uiState.routeLabel}"
+                                else -> "当前线路未确定"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (uiState.routeOffline) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.reprobeRoutes() }) {
+                            Text("重新检测")
+                        }
+                    }
+
+                    if (uiState.manualRouteId.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "已锁定线路，不再自动切换",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { viewModel.clearRoutePin() }) {
+                                Text("解除锁定")
+                            }
+                        }
+                    }
+
+                    uiState.routeMessage?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             if (uiState.savedServers.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -203,7 +290,8 @@ fun ServerSettingsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (isActive) "当前服务器" else "服务器",
+                                        text = "${routeLabelOf(server)} · " +
+                                            if (isActive) "当前服务器" else "服务器",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -231,6 +319,44 @@ fun ServerSettingsScreen(
                         }
 
                         if (isEditing) {
+                            // Route role: tagging one address as LAN and another
+                            // as WAN puts them in the same server group, which
+                            // is what lets the router switch without a re-login.
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "线路角色",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RouteRoleChip(
+                                        label = "内网",
+                                        selected = server.role == TokenProvider.ROLE_LAN
+                                    ) { viewModel.setRouteRole(server.id, TokenProvider.ROLE_LAN) }
+                                    RouteRoleChip(
+                                        label = "外网",
+                                        selected = server.role == TokenProvider.ROLE_WAN
+                                    ) { viewModel.setRouteRole(server.id, TokenProvider.ROLE_WAN) }
+                                    RouteRoleChip(
+                                        label = "单独",
+                                        selected = server.role == TokenProvider.ROLE_MANUAL
+                                    ) { viewModel.setRouteRole(server.id, TokenProvider.ROLE_MANUAL) }
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { viewModel.pinRoute(server.id) }) {
+                                        Text("锁定")
+                                    }
+                                }
+                                Text(
+                                    text = "标成内网/外网的地址会被视为同一台服务器，共用一次登录",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
                             Text(
                                 text = "服务器地址",
                                 style = MaterialTheme.typography.labelMedium,
@@ -404,6 +530,21 @@ fun ServerSettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun RouteRoleChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+    )
+}
+
+private fun routeLabelOf(server: TokenProvider.SavedServerProfile): String = when (server.role) {
+    TokenProvider.ROLE_LAN -> "内网"
+    TokenProvider.ROLE_WAN -> "外网"
+    else -> "直连"
 }
 
 private fun formatServerAddress(server: TokenProvider.SavedServerProfile): String {
