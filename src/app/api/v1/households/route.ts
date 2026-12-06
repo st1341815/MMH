@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/prisma";
 import { canWrite, getCurrentUser, isAdmin, isReadOnly } from "@/lib/server/auth";
 import { issueSessionCookies, sessionDaysFromRequest } from "@/lib/server/session-issue";
+import { HOUSEHOLD_COOKIE } from "@/lib/server/session-cookies";
 import { getHouseholdScope } from "@/lib/server/household-scope";
 import { getHouseholdDisplayName } from "@/lib/household-display";
 import { createLedgerWithDefaults } from "@/lib/households/create-ledger";
@@ -294,5 +295,28 @@ export async function DELETE(req: NextRequest) {
   // A ledger was deleted; refresh the installation inventory in the background.
   queueLedgerInventoryReport("ledger-deleted");
 
-  return NextResponse.json({ ok: true });
+  const response = NextResponse.json({ ok: true });
+  // If the session cookie still points at the ledger that just went away, the
+  // operator keeps a dead id in every subsequent request. Reads fall back to a
+  // real ledger on their own (getHouseholdScope), but anything that snapshots
+  // the raw cookie — the operation log does — would keep recording against a
+  // ledger that no longer exists. Repoint the cookie to a surviving ledger.
+  const cookieHouseholdId = req.cookies.get(HOUSEHOLD_COOKIE)?.value ?? "";
+  const stillExists = cookieHouseholdId
+    ? await prisma.household.findUnique({ where: { id: cookieHouseholdId }, select: { id: true } })
+    : null;
+  if (!stillExists) {
+    const fallback = await prisma.household.findFirst({
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+    });
+    if (fallback) {
+      response.cookies.set(HOUSEHOLD_COOKIE, fallback.id, {
+        path: "/",
+        maxAge: 31536000,
+        sameSite: "lax",
+      });
+    }
+  }
+  return response;
 }

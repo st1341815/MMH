@@ -39,6 +39,50 @@ const WRITE_TIMEOUT_MS = 2_000;
 /** 表还没建好（旧库未 db push）时只提示一次，避免每条请求刷一遍控制台。 */
 let tableMissingWarned = false;
 
+/**
+ * 账簿 id 校正缓存。
+ *
+ * proxy 写日志时直接把 cookie 里的 householdId 抄进来，而 cookie 可能是脏的：
+ * 新建账簿会把会话切到新账簿，账簿随后被删掉，cookie 却还留着那个已经不存在的
+ * id。之后每一次操作都记到一个谁也查不到的账簿名下，日志页看起来就像「停在
+ * 昨天」。这里按 60 秒缓存一份合法账簿列表做校正。
+ */
+const HOUSEHOLD_CACHE_TTL_MS = 60_000;
+let knownHouseholds: { ids: string[]; at: number } | null = null;
+
+async function getKnownHouseholdIds(): Promise<string[] | null> {
+  const now = Date.now();
+  if (knownHouseholds && now - knownHouseholds.at < HOUSEHOLD_CACHE_TTL_MS) {
+    return knownHouseholds.ids;
+  }
+  try {
+    const rows = await prisma.household.findMany({
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+      take: 50,
+    });
+    knownHouseholds = { ids: rows.map((row) => row.id), at: now };
+    return knownHouseholds.ids;
+  } catch {
+    // 读不到账簿列表就保持原值：宁可日志归属旧值，也不要凭空写成空。
+    return knownHouseholds?.ids ?? null;
+  }
+}
+
+/**
+ * 校正日志的账簿归属：
+ *   合法值 → 原样保留；
+ *   非法值 / 空值，且系统只有一个账簿 → 归属这个唯一账簿（单账簿部署的唯一解）；
+ *   非法值 / 空值，且多账簿 → 记为空，页面在单账簿视图里也会带出空归属记录。
+ */
+async function resolveHouseholdId(householdId: string | null): Promise<string | null> {
+  const ids = await getKnownHouseholdIds();
+  if (!ids) return householdId;
+  if (householdId && ids.includes(householdId)) return householdId;
+  if (ids.length === 1) return ids[0];
+  return null;
+}
+
 /** 自动清理的节流：最多每 10 分钟检查一次，且只在写入时顺带触发。 */
 let lastAutoPurgeAt = 0;
 const AUTO_PURGE_INTERVAL_MS = 10 * 60 * 1000;
@@ -91,7 +135,9 @@ export function recordOperation(input: RecordOperationInput): Promise<void> {
   };
 
   return withTimeout(
-    prisma.operationLog.create({ data: payload }).then(() => undefined),
+    resolveHouseholdId(payload.householdId)
+      .then((householdId) => prisma.operationLog.create({ data: { ...payload, householdId } }))
+      .then(() => undefined),
     WRITE_TIMEOUT_MS,
   )
     .then(() => {
@@ -189,7 +235,13 @@ export async function queryOperationLogs(query: OperationLogQuery): Promise<Oper
   const to = parseDateBoundary(query.to, true);
 
   const where: Record<string, unknown> = {};
-  if (!query.allHouseholds) where.householdId = query.householdId;
+  const and: Record<string, unknown>[] = [];
+  if (!query.allHouseholds) {
+    // 账簿上下文之外的记录（外部 API Key、定时任务、校正前的脏归属）householdId
+    // 为空。它们照样属于这次部署，单账簿视图必须一起带出来，否则这些操作会
+    // 在页面上凭空消失，看起来就像「日志停在昨天」。
+    and.push({ OR: [{ householdId: query.householdId }, { householdId: null }] });
+  }
   if (from || to) {
     const createdAt: Record<string, Date> = {};
     if (from) createdAt.gte = from;
@@ -200,14 +252,17 @@ export async function queryOperationLogs(query: OperationLogQuery): Promise<Oper
   if (query.result) where.result = query.result;
   const keyword = query.keyword?.trim();
   if (keyword) {
-    where.OR = [
-      { action: { contains: keyword } },
-      { module: { contains: keyword } },
-      { username: { contains: keyword } },
-      { path: { contains: keyword } },
-      { detail: { contains: keyword } },
-    ];
+    and.push({
+      OR: [
+        { action: { contains: keyword } },
+        { module: { contains: keyword } },
+        { username: { contains: keyword } },
+        { path: { contains: keyword } },
+        { detail: { contains: keyword } },
+      ],
+    });
   }
+  if (and.length > 0) where.AND = and;
 
   // 模块下拉不能跟着「模块」筛选自己收窄：筛了「账户」以后下拉里只剩账户，
   // 用户就没法切到别的模块了。所以再算一份不含 module 条件的分组给下拉用。
