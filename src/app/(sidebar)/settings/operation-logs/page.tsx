@@ -49,6 +49,15 @@ type LogPage = {
 
 const PAGE_SIZE_OPTIONS = [20, 30, 50, 100];
 
+/** 与服务端 AUTOMATION_USERNAME 保持一致（这里是 client 组件，不 import 服务端模块） */
+const AUTOMATION_LABEL = "系统自动";
+
+const SOURCE_OPTIONS = [
+  { value: "manual", label: "我的操作" },
+  { value: "automation", label: "系统自动" },
+  { value: "", label: "全部来源" },
+];
+
 const RESULT_OPTIONS = [
   { value: "", label: "全部结果" },
   { value: "submitted", label: "已提交" },
@@ -97,6 +106,9 @@ export default function OperationLogsPage() {
   const [to, setTo] = useState(todayString());
   const [module, setModule] = useState("");
   const [result, setResult] = useState("");
+  // 默认只看人做的。页面自动巡检（定投执行 / 货基结转 / 到期回款）混在列表里，
+  // 会让人以为自己点了什么没印象的操作。要看自动任务切成「系统自动」或「全部」。
+  const [source, setSource] = useState("manual");
   const [keyword, setKeyword] = useState("");
   const [keywordDraft, setKeywordDraft] = useState("");
   const [allHouseholds, setAllHouseholds] = useState(false);
@@ -115,6 +127,7 @@ export default function OperationLogsPage() {
     if (to) params.set("to", to);
     if (module) params.set("module", module);
     if (result) params.set("result", result);
+    if (source) params.set("source", source);
     if (keyword) params.set("keyword", keyword);
     if (allHouseholds) params.set("allHouseholds", "1");
 
@@ -138,7 +151,7 @@ export default function OperationLogsPage() {
     } finally {
       setLoading(false);
     }
-  }, [allHouseholds, from, keyword, module, page, pageSize, result, to]);
+  }, [allHouseholds, from, keyword, module, page, pageSize, result, source, to]);
 
   useEffect(() => {
     void load();
@@ -312,6 +325,24 @@ export default function OperationLogsPage() {
             </label>
 
             <label className="flex flex-col gap-1">
+              <span className="text-[11px] text-slate-500">来源</span>
+              <select
+                value={source}
+                onChange={(event) => {
+                  setSource(event.target.value);
+                  setPage(1);
+                }}
+                className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-800"
+              >
+                {SOURCE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1">
               <span className="text-[11px] text-slate-500">关键字</span>
               <input
                 value={keywordDraft}
@@ -451,7 +482,13 @@ export default function OperationLogsPage() {
                       </td>
                       <td className="px-3 py-2 text-[12px] text-slate-800">{item.action}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-[12px] text-slate-600">
-                        {item.username ?? "-"}
+                        {item.username === AUTOMATION_LABEL ? (
+                          <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 ring-1 ring-sky-200">
+                            {AUTOMATION_LABEL}
+                          </span>
+                        ) : (
+                          (item.username ?? "-")
+                        )}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2">
                         <span

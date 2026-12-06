@@ -151,6 +151,9 @@ const ACTION_RULES: { test: RegExp; method?: string; action: string }[] = [
   { test: /^\/api\/v1\/fund\/import$/, action: "导入基金交易" },
   { test: /^\/api\/v1\/stocks\/import$/, action: "导入股票交易" },
   { test: /^\/api\/v1\/regular-invest\/(execute|batch-execute|auto-execute)$/, action: "执行定期投资" },
+  // 自动通道单独给一句人话：光看「POST」分不出是用户点的还是页面自己跑的。
+  { test: /^\/api\/v1\/repo\/auto-redeem$/, action: "自动赎回逆回购" },
+  { test: /^\/api\/v1\/fund\/money-income\/accrue$/, action: "结转货基收益" },
   { test: /^\/api\/v1\/attachments$/, method: "DELETE", action: "删除附件" },
   { test: /^\/api\/v1\/attachments$/, action: "上传附件" },
 ];

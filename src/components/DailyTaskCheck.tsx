@@ -96,6 +96,8 @@ function assertOkResponse(res: Response, data: unknown, label: string) {
   }
 }
 
+const AUTOMATION_HEADER = "x-mmh-automation";
+
 export function DailyTaskCheck() {
   const running = useRef(false);
   const pathname = usePathname();
@@ -113,7 +115,7 @@ export function DailyTaskCheck() {
       try {
         const planRes = await fetch("/api/v1/regular-invest/auto-execute", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
         });
         const planData = await planRes.json().catch(() => null);
         assertOkResponse(planRes, planData, "scheduled task auto-execution");
@@ -128,7 +130,7 @@ export function DailyTaskCheck() {
 
         const pendingRes = await fetch("/api/v1/fund/refresh-pending", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
         });
         const pendingData = await pendingRes.json().catch(() => null);
         assertOkResponse(pendingRes, pendingData, "fund pending refresh");
@@ -137,7 +139,7 @@ export function DailyTaskCheck() {
 
         const stockRes = await fetch("/api/v1/stocks/prices/refresh-daily", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
         });
         const stockData = await stockRes.json().catch(() => null);
         assertOkResponse(stockRes, stockData, "stock close price refresh");
@@ -151,7 +153,7 @@ export function DailyTaskCheck() {
         try {
           const repoRes = await fetch("/api/v1/repo/auto-redeem", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
           });
           repoData = await repoRes.json().catch(() => null);
           assertOkResponse(repoRes, repoData, "repo auto redeem");
@@ -165,7 +167,7 @@ export function DailyTaskCheck() {
         try {
           const moneyIncomeRes = await fetch("/api/v1/fund/money-income/accrue", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
           });
           moneyIncomeData = await moneyIncomeRes.json().catch(() => null);
           assertOkResponse(moneyIncomeRes, moneyIncomeData, "money fund income accrual");

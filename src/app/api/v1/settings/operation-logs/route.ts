@@ -46,6 +46,7 @@ export async function GET(req: NextRequest) {
       module: searchParams.get("module"),
       result: searchParams.get("result"),
       keyword: searchParams.get("keyword"),
+      source: searchParams.get("source"),
       householdId,
       allHouseholds,
     });

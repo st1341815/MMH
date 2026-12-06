@@ -840,7 +840,8 @@ export function StockHoldingsPanel({
     try {
       await fetch("/api/v1/repo/auto-redeem", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // 进页签自动补一次到期回款，不是用户点的，别在操作日志里记成人工操作
+        headers: { "Content-Type": "application/json", "x-mmh-automation": "repo-tab-open" },
         body: JSON.stringify({ accountId }),
       });
     } catch {

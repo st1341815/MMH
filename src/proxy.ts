@@ -18,6 +18,7 @@ import {
 import { resolveSessionUser } from "@/lib/server/session-user";
 // [FORK] 操作日志：写请求统一落一条记录（设置 → 系统与维护 → 操作日志）
 import {
+  AUTOMATION_USERNAME,
   correctSessionHouseholdId,
   recordOperation,
   type OperationLogResult,
@@ -220,6 +221,18 @@ function writeDeniedResponse(req: NextRequest, status: number, code: string, mes
  * 记录是 fire-and-forget 的：不 await、不抛错，绝不因为日志拖慢或打断请求。
  * 只在会话已通过登录校验的分支调用，未认证的请求不记录，避免被刷爆日志表。
  */
+/**
+ * [FORK] 页面里的自动巡检会 POST 写接口：进入页面时的开机检查（定投执行、货基
+ * 收益结转、到期回款），以及进逆回购页签补一次回款。它们都带着登录 cookie，
+ * 如果不管，日志里就成了「admin 执行定期投资」——用户明明只是在看基金页。
+ * 前端给这类请求带上 `x-mmh-automation`，这里换成「系统自动」并把触发场景记进
+ * 说明，人工操作不受影响。
+ */
+const AUTOMATION_SOURCES: Record<string, string> = {
+  "startup-check": "进入页面自动巡检",
+  "repo-tab-open": "进入逆回购页签补到期回款",
+};
+
 function logWriteRequest(
   req: NextRequest,
   identity: { userId?: string | null; username?: string | null; householdId?: string | null },
@@ -230,6 +243,11 @@ function logWriteRequest(
   if (!descriptor) return;
   const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
   const ip = forwardedFor.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+  const automationCode = req.headers.get("x-mmh-automation");
+  const automationLabel = automationCode ? (AUTOMATION_SOURCES[automationCode] ?? "页面自动任务") : null;
+  const detail = automationLabel
+    ? `${automationLabel}（触发账号 ${identity.username ?? "未知"}）`
+    : (extra?.detail ?? null);
   void recordOperation({
     module: descriptor.module,
     action: descriptor.action,
@@ -238,12 +256,12 @@ function logWriteRequest(
     query: summarizeQuery(req.nextUrl.search),
     householdId: identity.householdId ?? null,
     userId: identity.userId ?? null,
-    username: identity.username ?? null,
+    username: automationLabel ? AUTOMATION_USERNAME : (identity.username ?? null),
     result: extra?.result ?? "submitted",
     statusCode: extra?.statusCode ?? null,
     ip,
     userAgent: req.headers.get("user-agent"),
-    detail: extra?.detail ?? null,
+    detail,
   });
 }
 

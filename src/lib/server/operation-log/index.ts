@@ -30,6 +30,14 @@ export type RecordOperationInput = {
   detail?: string | null;
 };
 
+/**
+ * [FORK] 日志里的「系统自动」操作人。
+ *
+ * 页面自动巡检（开机检查、进逆回购页签补回款）会 POST 写接口，proxy 把它们记成
+ * 这个操作人，好让日志页能把「我做的」和「系统自己跑的」分开。
+ */
+export const AUTOMATION_USERNAME = "系统自动";
+
 /** 默认保留天数：超过这个天数的日志会被自动清理（可用 OPERATION_LOG_RETENTION_DAYS 覆盖）。 */
 export const DEFAULT_RETENTION_DAYS = 180;
 
@@ -193,6 +201,8 @@ export type OperationLogQuery = {
   module?: string | null;
   result?: string | null;
   keyword?: string | null;
+  /** manual = 只看人做的；automation = 只看系统自动；空 = 全部 */
+  source?: string | null;
   /** 非空时只看这个账簿 */
   householdId: string;
   /** 管理员的「全部账簿」开关 */
@@ -261,6 +271,14 @@ export async function queryOperationLogs(query: OperationLogQuery): Promise<Oper
   }
   if (query.module) where.module = query.module;
   if (query.result) where.result = query.result;
+  const source = query.source?.trim();
+  if (source === "automation") {
+    and.push({ username: AUTOMATION_USERNAME });
+  } else if (source === "manual") {
+    // 注意 username 可能是 NULL（未记录操作人），`!=` 会把 NULL 行一起丢掉，
+    // 所以显式把 NULL 归到「人工」这边，避免统计口径和列表对不上。
+    and.push({ OR: [{ username: null }, { username: { not: AUTOMATION_USERNAME } }] });
+  }
   const keyword = query.keyword?.trim();
   if (keyword) {
     and.push({
