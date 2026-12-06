@@ -3,12 +3,10 @@ package com.mmh.app.ui.main
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mmh.app.data.local.TokenProvider
-import com.mmh.app.data.remote.ConnectionRouter
 import com.mmh.app.data.repository.MobileSyncRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
@@ -24,19 +22,12 @@ data class MainUiState(
 @HiltViewModel
 class MainViewModel @Inject constructor(
     tokenProvider: TokenProvider,
-    private val mobileSyncRepository: MobileSyncRepository,
-    connectionRouter: ConnectionRouter
+    private val mobileSyncRepository: MobileSyncRepository
 ) : ViewModel() {
     val uiState = MainUiState(
         username = tokenProvider.getUsername(),
         householdName = tokenProvider.getHouseholdName()
     )
-
-    /**
-     * Route switches worth telling the user about ("已切换到内网线路"). Silent
-     * when the router merely re-confirms the current route.
-     */
-    val routeEvents: SharedFlow<ConnectionRouter.RouteEvent> = connectionRouter.events
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
