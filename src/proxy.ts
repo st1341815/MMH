@@ -17,7 +17,11 @@ import {
 } from "@/lib/server/session-cookies";
 import { resolveSessionUser } from "@/lib/server/session-user";
 // [FORK] 操作日志：写请求统一落一条记录（设置 → 系统与维护 → 操作日志）
-import { recordOperation, type OperationLogResult } from "@/lib/server/operation-log";
+import {
+  correctSessionHouseholdId,
+  recordOperation,
+  type OperationLogResult,
+} from "@/lib/server/operation-log";
 import { describeOperation, summarizeQuery } from "@/lib/server/operation-log/route-map";
 
 const CACHE_TTL = 5_000;
@@ -243,6 +247,27 @@ function logWriteRequest(
   });
 }
 
+/**
+ * [FORK] 会话 cookie 里的账簿 id 自愈。
+ *
+ * 新建账簿会把会话切到新账簿，账簿随后被删掉时 cookie 还留着那个已经不存在的
+ * id。日志归属靠 recordOperation 兜得住，但 cookie 本身也该纠正回来，否则每个
+ * 写请求都要再校正一次。查不到真实账簿时不写 cookie，避免把一个有效会话改坏。
+ */
+async function nextWithCorrectedHousehold(householdId: string | null): Promise<NextResponse> {
+  const response = NextResponse.next();
+  if (!householdId) return response;
+  const corrected = await correctSessionHouseholdId(householdId);
+  if (corrected && corrected !== householdId) {
+    response.cookies.set(HOUSEHOLD_COOKIE, corrected, {
+      path: "/",
+      maxAge: 31536000,
+      sameSite: "lax",
+    });
+  }
+  return response;
+}
+
 function isAllowedReadOnlyMutation(req: NextRequest): boolean {  const { pathname, searchParams } = req.nextUrl;
   if (
     pathname === "/api/v1/auth/logout" ||
@@ -362,7 +387,7 @@ export async function proxy(req: NextRequest) {
       }
     }
     logWriteRequest(req, logIdentity);
-    return NextResponse.next();
+    return nextWithCorrectedHousehold(logIdentity.householdId);
   }
 
   if (pathname.startsWith("/api/")) {

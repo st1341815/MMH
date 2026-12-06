@@ -173,6 +173,17 @@ function maybeAutoPurge() {
     });
 }
 
+/**
+ * 供 proxy 校正会话 cookie 用的对外入口：返回一个真实存在的账簿 id。
+ *
+ * 会话 cookie 里可能留着已经删掉的账簿 id（新建账簿后会话切过去、账簿再被删），
+ * 日志侧 recordOperation 已经能兜住归属，但 cookie 本身也该自愈，否则每个请求
+ * 都要校正一次。返回 null 表示无从判断（多账簿又给了脏值），此时调用方不要动 cookie。
+ */
+export function correctSessionHouseholdId(householdId: string | null): Promise<string | null> {
+  return resolveHouseholdId(householdId);
+}
+
 export type OperationLogQuery = {
   page?: number;
   pageSize?: number;
