@@ -158,7 +158,22 @@ const ACTION_RULES: { test: RegExp; method?: string; action: string }[] = [
   { test: /^\/api\/v1\/attachments$/, action: "上传附件" },
 ];
 
-const SETTINGS_PAGE_MODULES: { test: RegExp; module: string }[] = [
+/**
+ * 页面路由 → 模块：业务页的 server action 表单直接 POST 到当前页面地址。
+ *
+ * 这类请求 pathname 是 `/` / `/accounts` / `/reimbursements` 这种页面地址，正则
+ * 匹配不到 `/api/v1/*`。以前只列了设置页，于是首页记账（`createTransaction`）这类
+ * 最主力的写操作一条都留不下来 —— 明细流水日志里只有 API 通道的编辑/删除/排序，
+ * 看不到任何「新增」。这里把带 server action 的业务页面补齐。
+ */
+const PAGE_MODULES: { test: RegExp; module: string }[] = [
+  { test: /^\/transactions(\/|$)/, module: "明细流水" },
+  { test: /^\/accounts(\/|$)/, module: "账户" },
+  { test: /^\/insurance(\/|$)/, module: "保险" },
+  { test: /^\/liabilities(\/|$)/, module: "负债" },
+  { test: /^\/reimbursements(\/|$)/, module: "报销" },
+  { test: /^\/regular-invest(\/|$)/, module: "定期投资" },
+  { test: /^\/funds(\/|$)/, module: "基金" },
   { test: /^\/settings\/family-members/, module: "家庭成员" },
   { test: /^\/settings\/counterparties/, module: "往来对象" },
   { test: /^\/settings\/institutions/, module: "机构" },
@@ -168,16 +183,42 @@ const SETTINGS_PAGE_MODULES: { test: RegExp; module: string }[] = [
   { test: /^\/settings\/users/, module: "用户管理" },
   { test: /^\/settings\/ledgers/, module: "账簿" },
   { test: /^\/settings\/operation-logs/, module: "操作日志" },
-  { test: /^\/regular-invest/, module: "定期投资" },
   { test: /^\/settings(\/|$)/, module: "系统设置" },
+  // 首页：记账、编辑投资、存款到期续存、报销单等大部分 server action 都挂在这里
+  { test: /^\/$/, module: "明细流水" },
 ];
+
+/**
+ * 子路径部署（MMH_BASE_PATH）时 proxy 看到的路径可能带前缀。带前缀会让
+ * `/^\/$/`、`/^\/accounts/` 这些页面规则和 `/^\/api\/v1/` 全部失效，日志会静默
+ * 变空——这种失联极难查，所以这里先归一化一次。前缀为空时是恒等变换。
+ */
+const BASE_PATH = (process.env.NEXT_PUBLIC_MMH_BASE_PATH || process.env.MMH_BASE_PATH || "")
+  .trim()
+  .replace(/\/+$/, "");
+
+function stripBasePath(pathname: string): string {
+  if (!BASE_PATH) return pathname;
+  if (pathname === BASE_PATH) return "/";
+  if (pathname.startsWith(`${BASE_PATH}/`)) return pathname.slice(BASE_PATH.length);
+  return pathname;
+}
 
 /**
  * 判定一次请求是否要留痕，以及记成哪个模块/动作。
  * 返回 null = 不记录（读方法、只读 POST、静态资源、内部导航）。
+ *
+ * `serverAction`：这个请求是不是 Next 的 server action 表单提交（proxy 按
+ * `next-action` 头判定）。业务页的写操作几乎都走这条通道，pathname 是页面地址，
+ * 只有认出来才不会漏记；同时它也能挡掉「非表单的杂项 POST 到页面地址」。
  */
-export function describeOperation(method: string, pathname: string): OperationDescriptor | null {
+export function describeOperation(
+  method: string,
+  rawPathname: string,
+  options?: { serverAction?: boolean },
+): OperationDescriptor | null {
   const verb = method.toUpperCase();
+  const pathname = stripBasePath(rawPathname);
   if (!WRITE_METHODS.has(verb)) return null;
   if (!pathname || pathname.startsWith("/_next")) return null;
   if (pathname.startsWith("/api/") && matchesAny(pathname, READ_ONLY_PATHS)) return null;
@@ -186,9 +227,10 @@ export function describeOperation(method: string, pathname: string): OperationDe
     (rule) => rule.test.test(pathname) && (!rule.method || rule.method === verb),
   );
 
-  // 设置页的 server action：表单直接 POST 到页面地址
+  // 业务页的 server action：表单直接 POST 到页面地址
   if (!pathname.startsWith("/api/")) {
-    const pageRule = SETTINGS_PAGE_MODULES.find((rule) => rule.test.test(pathname));
+    if (!options?.serverAction) return null;
+    const pageRule = PAGE_MODULES.find((rule) => rule.test.test(pathname));
     if (!pageRule) return null;
     return { module: pageRule.module, action: actionOverride?.action ?? "提交页面表单" };
   }

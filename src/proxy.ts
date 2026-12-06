@@ -233,18 +233,48 @@ const AUTOMATION_SOURCES: Record<string, string> = {
   "repo-tab-open": "进入逆回购页签补到期回款",
 };
 
+/**
+ * [FORK] 自动任务的留痕去重。
+ *
+ * 巡检是「每次加载页面都跑一轮」的：一轮连发三个写接口，用户来回切页面时，六秒
+ * 就能写二十条一模一样的「进入页面自动巡检」。这类记录对人没有任何信息量，只会
+ * 把真人的操作淹掉。
+ *
+ * 口径：同一个触发来源 + 同一个路径，每个本地日期只留第一条。真正的执行细节
+ * （今天结转了几笔、赎回了几笔）在「执行回执」和定时任务页里，日志只负责证明
+ * 「今天系统动过这条链路」。进程重启会重置，最多多出一条，可以接受。
+ */
+const automationLoggedDay = new Map<string, string>();
+
+function shouldLogAutomation(code: string, pathname: string): boolean {
+  const day = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
+  const key = `${code}:${pathname}`;
+  if (automationLoggedDay.get(key) === day) return false;
+  if (automationLoggedDay.size > 200) automationLoggedDay.clear();
+  automationLoggedDay.set(key, day);
+  return true;
+}
+
+/** Next 的 server action 表单提交会带 `next-action` 头（大小写由 Headers 归一）。 */
+function isServerActionRequest(req: NextRequest): boolean {
+  return Boolean(req.headers.get("next-action"));
+}
+
 function logWriteRequest(
   req: NextRequest,
   identity: { userId?: string | null; username?: string | null; householdId?: string | null },
   extra?: { result?: OperationLogResult; statusCode?: number | null; detail?: string | null },
 ) {
   const pathname = req.nextUrl.pathname;
-  const descriptor = describeOperation(req.method, pathname);
+  const serverAction = isServerActionRequest(req);
+  const descriptor = describeOperation(req.method, pathname, { serverAction });
   if (!descriptor) return;
   const forwardedFor = req.headers.get("x-forwarded-for") ?? "";
   const ip = forwardedFor.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
   const automationCode = req.headers.get("x-mmh-automation");
   const automationLabel = automationCode ? (AUTOMATION_SOURCES[automationCode] ?? "页面自动任务") : null;
+  // 自动任务按「来源 + 路径 + 当天」去重：一次巡检的三个接口各留一条，重复加载不再刷屏。
+  if (automationCode && automationLabel && !shouldLogAutomation(automationCode, pathname)) return;
   const detail = automationLabel
     ? `${automationLabel}（触发账号 ${identity.username ?? "未知"}）`
     : (extra?.detail ?? null);
