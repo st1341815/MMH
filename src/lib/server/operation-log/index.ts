@@ -344,7 +344,11 @@ export async function purgeOperationLogs(options: {
   householdId?: string | null;
 }): Promise<PurgeResult> {
   const where: Record<string, unknown> = {};
-  if (options.householdId) where.householdId = options.householdId;
+  if (options.householdId) {
+    // 与查询口径保持一致：单账簿视图把「账簿上下文之外」（householdId 为空）
+    // 的记录也显示出来，清理时就得一起清掉，否则点完「清空」页面还有残留。
+    where.AND = [{ OR: [{ householdId: options.householdId }, { householdId: null }] }];
+  }
   const days = options.olderThanDays;
   if (typeof days === "number" && Number.isFinite(days) && days > 0) {
     where.createdAt = { lt: new Date(Date.now() - days * 24 * 60 * 60 * 1000) };
