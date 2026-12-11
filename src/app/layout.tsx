@@ -1,4 +1,5 @@
 import "./globals.css";
+import localFont from "next/font/local";
 import Script from "next/script";
 import type { Metadata, Viewport } from "next";
 import { cookies } from "next/headers";
@@ -6,6 +7,7 @@ import { IconSprite } from "@/components/IconSprite";
 import { ModalDragController } from "@/components/ModalDragController";
 import { PwaServiceWorkerRegistration } from "@/components/PwaServiceWorkerRegistration";
 import { ClientLogCollector } from "@/components/ClientLogCollector";
+import { ClearableInputsHost } from "@/components/ClearableInputsHost";
 import { HintLayer } from "@/components/HintLayer";
 import { I18nProvider } from "@/components/I18nProvider";
 import { DeviceKindProvider } from "@/components/DeviceKindProvider";
@@ -13,8 +15,27 @@ import PreferencesSync from "@/components/PreferencesSync";
 import { getDeviceKind } from "@/lib/server/device-kind";
 import { getAppVersion } from "@/lib/server/system-update/service";
 import { DISPLAY_LANGUAGE_COOKIE } from "@/lib/server/i18n";
+// zh-CN 之外的语言字典不在客户端包里：这里把「本次请求用的那份」作为 prop
+// 交给 I18nProvider，首屏 SSR 与客户端首次渲染用同一份表，不会闪中文、
+// 也不会 hydration 不一致。切语言时再按需 import（见 I18nProvider）。
+import { SERVER_EXTRA_CATALOGS } from "@/lib/server/i18n-catalogs";
 import type { DisplayLanguage } from "@/lib/client/appPreferences";
 import { MMH_BASE_PATH, withBasePath } from "@/lib/base-path";
+
+/**
+ * Inter 自带一份 latin 子集（variable，100–900 一个字重文件）。以前是
+ * globals.css 顶部 `@import fonts.googleapis.com`，那是整站唯一的第三方
+ * 阻塞资源：国内手机上常常连不上，浏览器要等它超时才应用样式表。
+ * 现在走 next/font/local，文件跟 /_next/static 一起发（还会自动 preload），
+ * 汉字/假名照旧回落到系统字体栈，排版结果与之前一致。
+ */
+const inter = localFont({
+  src: "./fonts/inter-latin.woff2",
+  weight: "100 900",
+  style: "normal",
+  display: "swap",
+  variable: "--font-inter",
+});
 
 export const metadata: Metadata = {
   applicationName: "MoneyMoneyHome",
@@ -260,6 +281,7 @@ export default async function RootLayout({
       lang={displayLanguage}
       data-device={deviceKind}
       data-app-version={appVersion || undefined}
+      className={inter.variable}
       suppressHydrationWarning
     >
       <body
@@ -275,10 +297,16 @@ export default async function RootLayout({
           />
         ) : null}
         <DeviceKindProvider value={deviceKind}>
-          <I18nProvider initialLanguage={displayLanguage}>{children}</I18nProvider>
+          <I18nProvider
+            initialLanguage={displayLanguage}
+            initialCatalog={displayLanguage === "zh-CN" ? undefined : SERVER_EXTRA_CATALOGS[displayLanguage]}
+          >
+            {children}
+          </I18nProvider>
         </DeviceKindProvider>
         <PreferencesSync />
         <ModalDragController />
+        <ClearableInputsHost />
         <HintLayer />
         <PwaServiceWorkerRegistration />
         <ClientLogCollector />

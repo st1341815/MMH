@@ -74,9 +74,13 @@ function mapDetailEntry(
     postedAt: toDateOnlyLocalOrNull(entry.postedAt),
     createdAt: toIsoOrNull(entry.createdAt),
     entryOrigin: entry.entryOrigin ?? null,
+    // 合并还款批次：客户端切账单月时也要能折叠成一行汇总（与首屏 RSC 同口径）。
+    transferGroupId: entry.transferGroupId ?? null,
     dayOrder: entry.dayOrder ?? 0,
     amount: toNumber(
       entry.type === TransactionType.transfer && billAccountIdSet.has(entry.toAccountId ?? "")
+        // 行金额保持原值：卡侧含券包的口径由 signedCreditBillAmountFromCardSide
+        // 统一加（账单统计 / 明细表共用），这里再加一次会重复计入。
         ? Math.abs(toNumber(entry.amount))
         : entry.amount,
     ),
@@ -106,6 +110,9 @@ function mapDetailEntry(
     source: entry.source,
     insuranceProductId: entry.insuranceProductId ?? null,
     principalAmount: entry.principalAmount != null ? toNumber(entry.principalAmount) : null,
+    // 券 / 包抵扣：明细表与账单统计共用 signedCreditBillAmountFromCardSide，
+    // 该方法要靠这个字段把券包加进卡侧金额，缺了就会少算。
+    voucherAmount: entry.voucherAmount != null ? toNumber(entry.voucherAmount) : null,
     interestAmount: entry.interestAmount != null ? toNumber(entry.interestAmount) : null,
     feeAmount: entry.feeAmount != null ? toNumber(entry.feeAmount) : null,
     depositAnnualRate: entry.depositAnnualRate != null ? toNumber(entry.depositAnnualRate) : null,

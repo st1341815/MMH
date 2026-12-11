@@ -470,6 +470,16 @@ function applyRuntimeMigrations(db) {
   // 漏掉会让升级后的桌面库读写明细时报 "no such column: voucherAmount"。
   addColumnIfMissing(db, "transactions", "voucherAmount", "DECIMAL(18,2)");
   addColumnIfMissing(db, "transactions", "voucherSourceEntryId", "TEXT");
+  // 2026-12-02 合并还款批次 id：同一次还款的几笔转账共用一个 id，明细据此折叠成一行。
+  // 与 prisma/migrations/20261202_add_transfer_group_id、build-fnos-package.cjs 的
+  // 20261202_add_transfer_group_id 同义（可空）。漏掉这段：升级后的桌面库读写明细会报
+  // "no such column: transferGroupId"。
+  addColumnIfMissing(db, "transactions", "transferGroupId", "TEXT");
+  db.exec('CREATE INDEX IF NOT EXISTS "transactions_transferGroupId_idx" ON "transactions"("transferGroupId")');
+  // 2026-12-04 标签停用：与 prisma/migrations/20261204_add_tag_is_active、
+  // build-fnos-package.cjs 的 20261204_add_tag_is_active 同义。存量标签默认启用，
+  // 漏掉这段：升级后的桌面库读写标签会报 "no such column: isActive"。
+  addColumnIfMissing(db, "Tag", "isActive", "BOOLEAN NOT NULL DEFAULT 1");
   // 2026-10-17 金属交易到账日。与 build-fnos-package.cjs 的
   // 20261017_add_metal_arrival_date 同义（可空，读取侧回退到 date）。
   // 0.1.74 漏了这段，升级后的桌面库查贵金属会报 "no such column: arrivalDate"。
@@ -901,19 +911,22 @@ step("pack file-level update (resources/app zip + manifest)");
   }
   const zipSize = fs.statSync(zipPath).size;
   const sha512 = crypto.createHash("sha512").update(fs.readFileSync(zipPath)).digest("hex");
-  const electronVersion = JSON.parse(
-    fs.readFileSync(path.join(root, "node_modules", "electron", "package.json"), "utf8"),
-  ).version;
-  // false = replacing resources\app is enough. True when the Electron/Chromium
-  // runtime itself changes, and also via MMH_REQUIRES_INSTALLER for the one
-  // release that has to drag 0.1.79 off its own broken swap: the swap code runs
-  // from the *installed* asar, so no payload can ever fix it — 0.1.79 must be
-  // moved by the NSIS installer (see electron/main.cjs stopServerForUpdate).
+  // 清单只声明「最低 Electron」，不写精确版本（见 electron/app-updater.cjs 顶部）。
+  // 精确相等会让 0.1.92 的 44.2.0 外壳把 0.1.93/0.1.94 的 44.3.0 payload 判成
+  // 「必须重装」，而实测那份 payload 在 44.2.0 外壳上能正常启动（health 200）。
+  // 只有确实需要更新运行时（新 Node API 等）时才抬高这个下限，并且先在旧外壳上验过。
+  const payloadMinElectron = String(process.env.MMH_MIN_ELECTRON || "44.2.0").trim() || "44.2.0";
+  // false = replacing resources\app is enough (the normal case, including a
+  // patch/minor Electron bump: the shell stays put and only the server payload
+  // moves). True only via MMH_REQUIRES_INSTALLER: the escape hatch for a shell
+  // whose own swap is broken (0.1.79 — that code runs from the *installed* asar,
+  // so no payload can ever fix it) or for a payload that really needs a newer
+  // runtime (see electron/main.cjs stopServerForUpdate).
   const requiresInstaller = /^(1|true|yes)$/i.test(String(process.env.MMH_REQUIRES_INSTALLER || ""));
   const manifest = {
     appId: "com.mmh.desktop",
     version,
-    electron: electronVersion,
+    electronMin: payloadMinElectron,
     requiresInstaller,
     url: UPDATE_FEED.url + zipName,
     size: zipSize,
