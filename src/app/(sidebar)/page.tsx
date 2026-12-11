@@ -1,4 +1,6 @@
 import { redirect } from "next/navigation";
+// 名字不能叫 dynamic：本文件底部导出了路由段配置 `export const dynamic`。
+import nextDynamic from "next/dynamic";
 import { prisma } from "@/lib/db/prisma";
 import { getRequestTimeZone } from "@/lib/server/business-time-zone";
 import { connection } from "next/server";
@@ -11,29 +13,42 @@ import { TransactionFormModal } from "@/components/TransactionFormModal";
 import { MobileTransactionForm } from "@/components/mobile/MobileTransactionForm";
 import { InvestmentFormModal } from "@/components/InvestmentFormModal";
 import { StockTransactionFormModal } from "@/components/StockTransactionFormModal";
-import { StockHoldingsPanel } from "@/components/StockHoldingsPanel";
 import { PropertyFormModal } from "@/components/PropertyFormModal";
-import { PropertyShell } from "@/components/PropertyShell";
 import { WealthFormModal } from "@/components/WealthFormModal";
 import { BondFormModal } from "@/components/BondFormModal";
 import { DepositFormModal } from "@/components/DepositFormModal";
 import { InsuranceFormModal } from "@/components/InsuranceFormModal";
 import { InsuranceEntryEditBridge } from "@/components/InsuranceEntryEditBridge";
-import { LiabilityShell } from "@/components/LiabilityShell";
 import { LiabilityTransactionModal } from "@/components/LiabilityTransactionModal";
-import { FundShell } from "@/components/FundShell";
-import { BondShell, type BondShellEntry } from "@/components/BondShell";
-import { DepositShell } from "@/components/DepositShell";
-import { InsuranceShell } from "@/components/InsuranceShell";
 import { RegularInvestForm } from "@/components/RegularInvestForm";
 import { DashboardOverview } from "@/components/DashboardOverview";
 import { UnifiedEntryLauncher } from "@/components/UnifiedEntryLauncher";
 import { MoneyFundHeaderButton } from "@/components/accounts/MoneyFundHeaderButton";
 import type { DetailEntry } from "@/components/DetailViewClient";
 import { BasicDetailPanel } from "@/components/BasicDetailPanel";
-import { CreditBillSummaryTable } from "@/components/CreditBillSummaryTable";
-import { CreditBillDetailPanel } from "@/components/CreditBillDetailPanel";
 import { ResizableVerticalSplit } from "@/components/ResizableVerticalSplit";
+import type { BondShellEntry } from "@/components/BondShell";
+
+/**
+ * 视图壳子按需加载。它们各自只服务一个 view（投资/债券/存款/保险/固定资产/
+ * 往来款/股票/账单），却在根路由里被静态 import，于是手机第一次打开「全部收支
+ * 记录」也要把基金走势（recharts）和七个壳子的代码全下载下来。改成
+ * `next/dynamic` 后：首屏只带当前视图用得到的那一个，切到别的视图时再按需取。
+ * 默认 ssr 仍为 true，服务端照旧渲染出完整 HTML，没有「先空后填」。
+ */
+const FundShell = nextDynamic(() => import("@/components/FundShell").then((m) => m.FundShell));
+const StockHoldingsPanel = nextDynamic(() => import("@/components/StockHoldingsPanel").then((m) => m.StockHoldingsPanel));
+const PropertyShell = nextDynamic(() => import("@/components/PropertyShell").then((m) => m.PropertyShell));
+const LiabilityShell = nextDynamic(() => import("@/components/LiabilityShell").then((m) => m.LiabilityShell));
+const BondShell = nextDynamic(() => import("@/components/BondShell").then((m) => m.BondShell));
+const DepositShell = nextDynamic(() => import("@/components/DepositShell").then((m) => m.DepositShell));
+const InsuranceShell = nextDynamic(() => import("@/components/InsuranceShell").then((m) => m.InsuranceShell));
+const CreditBillSummaryTable = nextDynamic(() =>
+  import("@/components/CreditBillSummaryTable").then((m) => m.CreditBillSummaryTable),
+);
+const CreditBillDetailPanel = nextDynamic(() =>
+  import("@/components/CreditBillDetailPanel").then((m) => m.CreditBillDetailPanel),
+);
 
 
 import { calculateWealthCashDividendProfit, recalcWealthPositions } from "@/lib/wealth-position";
@@ -74,6 +89,7 @@ import {
 } from "@/lib/server/business-transaction-entries";
 import { getInsuranceDetailCategoryName, getInsuranceDetailNote } from "@/lib/insurance/detail-display";
 import { systemCategoryLabel } from "@/lib/system-category-labels";
+import { repoCategoryLabel } from "@/lib/bond-entry-display";
 import { compareCategoryOrder, sortCategorySources } from "@/components/categorySmartSelect";
 import { computeInsuranceAccountDisplayBalances } from "@/lib/insurance/balance";
 import { insuranceCashValueDelta } from "@/lib/insurance/transaction";
@@ -999,6 +1015,9 @@ export default async function Home({
     }
     if (column === "category") {
       if (isCreditCardRepaymentForDisplay(e)) return t("transaction.category.creditCardRepayment");
+      // 逆回购行按逆回购自己的分类显示，不能沿用落库时的「城投债…」分类名。
+      const repoLabel = repoCategoryLabel(e, t);
+      if (repoLabel) return repoLabel;
       const categoryLabel = systemCategoryLabel(e.categoryName, t);
       if (categoryLabel) return categoryLabel;
       if (e.type === TransactionType.income && e.source === "advance") {
@@ -1214,8 +1233,11 @@ export default async function Home({
     // `account.balance`，明细口径会把它算成 0（2026-10-18）。
     const value = account.isAggregate
       ? toNumber(account.balance)
+      // 投资账户没有「余额」这回事（2026-12-09 用户口径）：资金账户才有余额，
+      // 投资账户一律是市值。`Account.balance` 对投资账户没有意义，绝不能兜底，
+      // 否则一个历史残值会以「市值」的面目出现在表头（曾出现 ¥15,283,349.26）。
       : isPureInvestmentAccount(account)
-      ? investBalByAccountId.get(account.id)?.marketValue ?? toNumber(account.balance)
+      ? investBalByAccountId.get(account.id)?.marketValue ?? 0
       : account.kind === AccountKind.insurance
         ? insuranceDisplayBalanceByAccountId.get(account.id) ?? 0
         : isLoanOrSettlementAccountKind(account.kind)
@@ -1302,6 +1324,9 @@ export default async function Home({
       // 自定义分组标签（2026-11-13）：首页账户下拉「按分组标签」维度靠它切节。
       accountGroupName: display.accountGroupName,
       institutionName: display.institutionName,
+      // 下拉标签用机构简称（招行·2758），但用户会按全称打拼音（zsyh = 招商银行）：
+      // 全称只进搜索别名，不显示。
+      institutionFullName: display.institutionFullName,
       institutionId: a.institutionId ?? "",
       institutionType: a.Institution?.type ?? "",
       counterpartyId: a.counterpartyId ?? "",
@@ -1328,7 +1353,10 @@ export default async function Home({
 
   // Build hierarchical SmartSelect options: grouped by AccountGroup (isHeader),
   // ungrouped accounts shown flat with institution as subLabel
-  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionName?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null };
+  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionName?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null; searchAliases?: string[] };
+  /** 只进搜索、不显示的别名：机构全称（标签里只有简称，见 SmartSelectOption.searchAliases）。 */
+  const accountSSSearchAliases = (a: { institutionFullName?: string | null; institutionName?: string | null }) =>
+    Array.from(new Set([a.institutionFullName?.trim(), a.institutionName?.trim()].filter((value): value is string => !!value)));
   const joinSSSubLabel = (parts: Array<string | null | undefined>) => {
     const result: string[] = [];
     const seen = new Set<string>();
@@ -1377,6 +1405,7 @@ export default async function Home({
           currency: a.currency ?? null,
           isAggregate: a.isAggregate === true,
           linkedFundCode: a.linkedFundCode ?? null,
+          searchAliases: accountSSSearchAliases(a),
         }));
       return [
         ...headerLabels.map(label => ({ id: `${headerPrefix}${label}`, label, isHeader: true })),
@@ -1423,6 +1452,7 @@ export default async function Home({
         currency: a.currency ?? null,
         isAggregate: a.isAggregate === true,
         linkedFundCode: a.linkedFundCode ?? null,
+        searchAliases: accountSSSearchAliases(a),
       }));
 
     // Build ungrouped account entries (no parentId)
@@ -1447,6 +1477,7 @@ export default async function Home({
       currency: a.currency ?? null,
       isAggregate: a.isAggregate === true,
       linkedFundCode: a.linkedFundCode ?? null,
+      searchAliases: accountSSSearchAliases(a),
     }));
 
     return [...groupHeaders, ...groupedItems, ...ungroupedItems];
@@ -1823,10 +1854,18 @@ export default async function Home({
     ? resolveLoanTypeValue(selectedLiabilityRow.loanType, selectedLiabilityRow.isConsumerLoan)
     : liabilityLoanTypeParam;
   const isLiabilityLoanLauncherContext = view === "liability" && !!selectedLoanTypeForLauncher;
+  // 标签停用只影响「新建交易」的标签下拉：按标签查看明细/统计时，标题仍要显示
+  // 停用标签的名字，所以这里按可读范围单独查一次。
+  const selectedTagName = tagIdParam
+    ? (await prisma.tag.findFirst({
+        where: { id: tagIdParam, ...readableTagWhere(householdId) },
+        select: { name: true },
+      }))?.name ?? ""
+    : "";
   // Liability view header title: 贷款上下文显示"贷款"，往来款上下文显示"往来款"，
   // 不再把整个负债视图硬编码成"贷款"。
   const selectedAccountLabel = (() => {
-    if (tagIdParam) return tags.find((tag) => tag.id === tagIdParam)?.name || t("statistics.allAccounts");
+    if (tagIdParam) return selectedTagName || t("statistics.allAccounts");
     if (isAllCashView) return t("nav.allCashEntries");
     if (view === "liability") return isLiabilityLoanLauncherContext ? t("account.kind.loan") : t("sidebar.section.settlements");
     if (view === "investproperty") return t("txForm.fixedAssetToggle");
@@ -1874,6 +1913,8 @@ export default async function Home({
           },
           select: {
             id: true,
+            // 合并还款批次：同一次还款的几笔转账在「往来款 / 贷款」明细里折叠成一行。
+            transferGroupId: true,
             date: true,
             createdAt: true,
             dayOrder: true,
@@ -2067,7 +2108,8 @@ export default async function Home({
 
   const selectedAccountRawBalanceValue = selectedAccount
     ? (isPureInvestmentAccount(selectedAccount)
-      ? investBalByAccountId.get(selectedAccount.id)?.marketValue ?? toNumber(selectedAccount.balance)
+      // 同上：投资账户只认市值，不读 `Account.balance`（它不是投资账户的概念）。
+      ? investBalByAccountId.get(selectedAccount.id)?.marketValue ?? 0
       : selectedAccount.kind === AccountKind.bank_credit
         ? creditBillBalanceValue
       : isLoanOrSettlementAccountKind(selectedAccount.kind)
@@ -2301,6 +2343,8 @@ export default async function Home({
     updatedAt: toIsoOrNull(e.updatedAt),
     // 创建来源（手工 / AI 识别 / Excel / 邮件 / 计划任务），明细表审计列使用。
     entryOrigin: e.entryOrigin ?? null,
+    // 合并还款批次：被还款账户明细据此把同一次还款的几笔折成一行。
+    transferGroupId: e.transferGroupId ?? null,
     dayOrder: e.dayOrder ?? 0,
     amount: linkedFundAmount,
     // Legacy income rows stored no currency: fall back to the posting account currency so
@@ -3118,7 +3162,12 @@ export default async function Home({
     ? liabilityDisplaySummaryValue
     : view === "investproperty" && investpropertyFilteredData
       ? investpropertyFilteredData.totalMarketValue
-      : selectedAccountDisplayValue;
+      // 股票视图的表头金额必须取表格自己那份持仓汇总（与「市值」列合计同源），
+      // 不能走 investBalances / Account.balance 的派生值：两者口径一分叉，
+      // 表头就和表里市值对不上（2026-12-09 用户报障）。
+      : view === "investstock" && investstockData
+        ? investstockData.totalMarketValue
+        : selectedAccountDisplayValue;
   const showDerivedViewHeaderAmount =
     !!currentInvestData ||
     (view === "investbond" && !!investbondData) ||
@@ -3505,7 +3554,7 @@ export default async function Home({
                 defaultAccountId={accountId || undefined}
                 lastRepayToAccountId={lastRepayToAccountId} lastRepayFromAccountId={lastRepayFromAccountId}
                 isCreditCardAccount={isBillAccount} showInvestment={isInvestAccount} action={createTransaction} editAction={updateTransactionFromDialog}
-                allTags={tags.map(t => ({ id: t.id, name: t.name, color: t.color }))}
+                allTags={tags.map(t => ({ id: t.id, name: t.name, color: t.color, isActive: t.isActive }))}
                 hideTrigger
               />
               {/* 手机端底部「记一笔」：根路由 /（全部收支记录、账户明细）没有移动端表单时，
@@ -3844,6 +3893,7 @@ export default async function Home({
                   defaultUpperHeight={360}
                   separatorLabel={t("sidebar.bill.resizeLabel")}
                   separatorTitle={t("sidebar.bill.resizeTitle")}
+                  stackOnMobile
                 >
                   {hasCreditBillSummaries ? (
                     <CreditBillSummaryTable

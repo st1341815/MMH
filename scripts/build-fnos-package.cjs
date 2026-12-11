@@ -2071,7 +2071,11 @@ ${externalNodeStartup}
     # port never frees 7777: the gateway would still listen on it and collide
     # with whatever the host already runs there.
     export MMH_LOCAL_TCP_PORT="\${MMH_LOCAL_TCP_PORT:-\${PORT:-${fnosDefaultPort}}}"
-    export MMH_LOCAL_TCP_HOST="\${MMH_LOCAL_TCP_HOST:-0.0.0.0}"
+    # fnOS app-center review (v0.1.94 rejection): a unified-gateway app must not
+    # bind a TCP port on all interfaces. Default the compatibility port to
+    # loopback only; MMH_LOCAL_TCP_HOST=0.0.0.0 is the explicit opt-in for
+    # legacy direct LAN access.
+    export MMH_LOCAL_TCP_HOST="\${MMH_LOCAL_TCP_HOST:-127.0.0.1}"
     # The fnOS build bakes Next's basePath to /app/mmh; the launcher reads this
     # to inject the prefix on the local TCP compatibility port (LAN/Android
     # clients hit "/" without it) while leaving the gateway socket untouched.
@@ -2498,6 +2502,29 @@ const path = require("node:path");
 const Database = require("better-sqlite3");
 
 const MIGRATIONS = [
+  {
+    // 标签停用（2026-12-04）：停用的标签不再出现在标签选择列表里，历史记录上的
+    // 关联保留。与 prisma/migrations/20261204_add_tag_is_active 同义。
+    // 漏掉这段：升级后的库读写标签会报 "no such column: isActive"。
+    version: "20261204_add_tag_is_active",
+    introducedIn: "0.1.94",
+    description: "Add Tag.isActive for disabling tags in pickers",
+    apply(db) {
+      if (!tableExists(db, "Tag")) return;
+      addColumnIfMissing(db, "Tag", "isActive", "BOOLEAN NOT NULL DEFAULT 1");
+    },
+  },
+  {
+    // 合并还款批次 id（2026-12-02）：同一次还款用多个资金账户时，几笔转账共用同一个
+    // transferGroupId，明细按它折叠成一行展示（账务仍是一笔一个资金账户）。
+    // 漏掉这段：升级后的库新建 / 读取转账会报 "no such column: transferGroupId"。
+    version: "20261202_add_transfer_group_id",
+    description: "Add transactions.transferGroupId for combined repayment display folding",
+    apply(db) {
+      addColumnIfMissing(db, "transactions", "transferGroupId", "TEXT");
+      db.exec('CREATE INDEX IF NOT EXISTS "transactions_transferGroupId_idx" ON "transactions"("transferGroupId")');
+    },
+  },
   {
     // 固定资产扩展属性与折旧（2026-11-15 用户裁定）：生产日期 / 重量（含单位）、
     // 折旧方式 / 折旧年限（月）/ 残值 / 累计折旧（折损）。口径实现在

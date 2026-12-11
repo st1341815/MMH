@@ -797,7 +797,8 @@ model WealthTransaction {
   @@map("wealth_transactions")
 }
 
-/// 债券（城投债 / 国债）产品主数据。债券不是基金，也不是普通理财：
+/// 债券（国债、城投债等）产品主数据。债券是大类，国债 / 城投债是其中并列的子类；
+/// 债券不是基金，也不是普通理财：
 /// 有自己的条款字段（票面利率、到期日、付息方式、计息基础、首次付息日），
 /// 不复用 WealthProduct / fund* 字段。
 model BondProduct {
@@ -1933,6 +1934,8 @@ model Tag {
   id          String     @id @default(cuid())
   name        String
   color       String?
+  /// 停用后不再出现在标签选择列表里；历史记录上的关联保留。
+  isActive    Boolean    @default(true)
   householdId String?
   EntryTag    EntryTag[]
   Household   Household? @relation(fields: [householdId], references: [id])
@@ -2328,6 +2331,9 @@ model TxRecord {
   // 在余额折叠里作为锚点（等价于「余额校准」）：它之前的流水变化不再影响它及之后的行。
   reconciledAt                        DateTime?
   reconciledBalance                   Decimal?                             @db.Decimal(18, 2)
+  // 「合并还款」批次：一次还款用多个资金账户时，各笔转账写同一个 id，
+  // 被还款账户明细据此折叠成一行（只影响展示，账务仍逐笔）。
+  transferGroupId                     String?
   Attachment                          Attachment[]
   EntryTag                            EntryTag[]
   account                             Account                              @relation("transactions_accountIdToAccount", fields: [accountId], references: [id])
@@ -2369,6 +2375,7 @@ model TxRecord {
   @@index([toAccountId, fundProductType])
   @@index([toAccountId, date, dayOrder])
   @@index([type])
+  @@index([transferGroupId])
   @@map("transactions")
 }
 

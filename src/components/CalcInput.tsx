@@ -303,8 +303,19 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
     { label: "1/2", val: "1/2" },
   ];
 
+  // 金额 / 表达式框**不加**「清空 ×」：右侧要么是计算器按钮，要么是表格单元格里的一格数字，
+  // 都不是「填一段文字再整段删掉」的输入。全局的清空机制也靠下面容器上的 `data-no-clear` 跳过它。
+  const showCalculator = !bare && !compact && !hideCalculator && !readOnly;
+  const reservedPaddingRight = bare
+    ? undefined
+    : compact
+      ? TRIGGER_RESERVED_COMPACT_PX
+      : showCalculator
+        ? TRIGGER_RESERVED_PX
+        : undefined;
+
   return (
-    <div className={`relative ${className ?? ""}`}>
+    <div className={`relative ${className ?? ""}`} data-no-clear="">
       <input
         ref={ref}
         inputMode={allowAmountFieldReferences ? "text" : "decimal"}
@@ -320,9 +331,7 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
         aria-label={ariaLabel}
         style={{
           caretColor: "var(--foreground)",
-          ...(bare || hideCalculator || readOnly
-            ? {}
-            : { paddingRight: compact ? TRIGGER_RESERVED_COMPACT_PX : TRIGGER_RESERVED_PX }),
+          ...(reservedPaddingRight === undefined ? {} : { paddingRight: reservedPaddingRight }),
         }}
         className={
           bare

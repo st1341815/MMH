@@ -235,7 +235,7 @@ type InvestmentEntry = {
   refundAmount?: number | null;
   realizedProfit?: number | null;
   feeRate?: string | number | null;
-  tags?: Array<{ id?: string; tagId?: string }> | null;
+  tags?: Array<{ id?: string; tagId?: string; name?: string | null; color?: string | null }> | null;
   tagIds?: string[] | null;
 };
 
@@ -341,7 +341,7 @@ type InvestmentEditDetail = {
   refundAmount?: number | null;
   linkedCandidateEntries?: LinkedCandidateEntry[];
   feeRate?: string | number | null;
-  tags?: Array<{ id?: string; tagId?: string }> | null;
+  tags?: Array<{ id?: string; tagId?: string; name?: string | null; color?: string | null }> | null;
   tagIds?: string[] | null;
 };
 
@@ -355,6 +355,46 @@ function inferNonNegativeDays(startDate?: string | null, endDate?: string | null
   const diff = Math.round((endTime - startTime) / 86400000);
   return diff >= 0 ? diff : null;
 }
+
+/**
+ * 编辑保存的本地补丁：只取表单真正提交、且明细行直接展示的字段。
+ *
+ * 份额 / 净值 / 手续费在提交前已经算好，与写库值同源；派生列（持仓成本、市值、
+ * 逐笔余额等）不在这里猜，等后台写完后 finance-changed 事件重新取一遍。
+ */
+function buildOptimisticEditPatch(data: FormData): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  const text = (key: string) => String(data.get(key) ?? "").trim();
+  if (data.has("date")) patch.date = text("date");
+  if (data.has("amount")) patch.amount = Number(text("amount")) || 0;
+  if (data.has("fundUnits")) {
+    const unitsValue = Number(text("fundUnits"));
+    patch.fundUnits = Number.isFinite(unitsValue) && unitsValue > 0 ? unitsValue : null;
+  }
+  if (data.has("fundNav")) {
+    const navValue = Number(text("fundNav"));
+    patch.fundNav = Number.isFinite(navValue) && navValue > 0 ? navValue : null;
+  }
+  if (data.has("fundFee")) {
+    const feeValue = Number(text("fundFee"));
+    patch.fundFee = Number.isFinite(feeValue) && feeValue >= 0 ? feeValue : null;
+  }
+  if (data.has("fundConfirmDate")) patch.fundConfirmDate = text("fundConfirmDate") || null;
+  if (data.has("fundArrivalDate")) patch.fundArrivalDate = text("fundArrivalDate") || null;
+  if (data.has("fundArrivalAmount")) {
+    const arrivalValue = Number(text("fundArrivalAmount"));
+    patch.fundArrivalAmount = Number.isFinite(arrivalValue) && arrivalValue > 0 ? arrivalValue : null;
+  }
+  if (data.has("memo")) patch.note = text("memo");
+  return patch;
+}
+
+/**
+ * 后台写库遇到传输错误时的重试间隔（毫秒）：首次失败等 0.8s，再失败等 2s，
+ * 合计最多 3 次。只重试「请求没送到 / 响应丢了」这类抛错 —— 业务拒绝会以
+ * `{ok:false,error}` 正常返回，不在这里重试。
+ */
+const EDIT_SAVE_RETRY_DELAYS_MS = [800, 2000];
 
 // 同一页面可能同时挂载两个 edit 实例（全局宿主 + FundShell 内嵌）。
 // 绑定记录的那个负责，未绑定记录的全局实例在有多实例时让位，避免弹两次。
@@ -383,6 +423,7 @@ export function InvestmentFormModal({
   hideTrigger,
   listenCreateEvents = true,
   fundUnitsDecimals: fundUnitsDecimalsProp,
+  onOptimisticEntryPatch,
 }: {
   mode: "create" | "edit";
   accountId: string;
@@ -407,6 +448,11 @@ export function InvestmentFormModal({
   hideTrigger?: boolean;
   listenCreateEvents?: boolean;
   fundUnitsDecimals?: number | null;
+  /**
+   * 编辑保存的乐观补丁：调用方把新值立刻落到本地行，返回回滚函数。
+   * 不给就只做「关窗 + 后台写库」，行内容等刷新回来再变。
+   */
+  onOptimisticEntryPatch?: (entryId: string, patch: Record<string, unknown>) => (() => void) | void;
 }) {
   const { t, language } = useI18n();
   const editInstanceKeyRef = useRef<object>({});
@@ -651,6 +697,16 @@ export function InvestmentFormModal({
   const lastResetEntryIdRef = useRef("");
   const [holdingSearch, setHoldingSearch] = useState(initFundCode && initFundName ? `${initFundCode} ${initFundName}` : "");
   const [submitting, setSubmitting] = useState(false);
+  // 后台写库被服务端拒绝（对账锁定 / 份额超限 / 余额校验…）时，弹窗带着草稿重开，
+  // 原因贴在窗口里，而不是弹一个 alert 让用户重新输一遍。
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // 程序化重开（保存被拒）时跳过一次「按 entry 回填」，否则用户刚填的值会被旧记录覆盖。
+  const reopenWithDraftRef = useRef(false);
+  // 异步回调里要判断「窗口此刻是不是已经被用户重新打开了」，用 ref 读实时值（state 会拿到旧闭包）。
+  const openStateRef = useRef(false);
+  useEffect(() => {
+    openStateRef.current = open;
+  }, [open]);
   const [nestedEntityType, setNestedEntityType] = useState<"cash-account" | "invest-account" | null>(null);
   // Local copy of nested option data (institutions/groups) so newly created
   // nested entities persist across account-dialog instances within this modal.
@@ -1294,6 +1350,11 @@ export function InvestmentFormModal({
     ].join("|");
     if (lastResetSignatureRef.current === resetSignature) return;
     lastResetSignatureRef.current = resetSignature;
+    // 保存被服务端拒绝后带着草稿重开：只记下签名，不回填旧值。
+    if (reopenWithDraftRef.current) {
+      reopenWithDraftRef.current = false;
+      return;
+    }
     if (lastResetEntryIdRef.current !== String(editEntry.id ?? "")) {
       lastResetEntryIdRef.current = String(editEntry.id ?? "");
       refundAmountEditedRef.current = false;
@@ -1391,6 +1452,7 @@ export function InvestmentFormModal({
     if (open) return;
     lastResetSignatureRef.current = "";
     refundAmountEditedRef.current = false;
+    setSaveError(null);
     // 关闭后不留悬而未决的提示状态，避免下次打开被上一轮的编辑带出来。
     pendingConfirmHintRef.current = null;
     pendingDeriveConfirmRef.current = null;
@@ -2367,6 +2429,7 @@ export function InvestmentFormModal({
     feeRaw?: string;
     feeRateRaw?: string;
     refundRaw?: string;
+    refundEnabled?: boolean;
     recalculateFeeFromRate?: boolean;
   }) {
     // 金属买入与基金同构：金额 = 克数 × 单价 + 手续费，所以手续费/份额的联动规则一致。
@@ -2376,6 +2439,9 @@ export function InvestmentFormModal({
     const nextAmountRaw = options?.amountRaw ?? amount;
     const nextNavRaw = options?.navRaw ?? nav;
     const nextRefundRaw = options?.refundRaw ?? arrivalAmount;
+    // 退款是否参与计算必须由调用方显式给出：改退款金额的那一次 onChange 里，
+    // buyResultStatus 还是上一次渲染的值，读 state 会把「刚填的全额退款」当成 0。
+    const refundEnabled = options?.refundEnabled ?? (buyResultStatus === "refund");
     let nextFeeRaw = options?.feeRaw ?? fee;
 
     if (options?.recalculateFeeFromRate) {
@@ -2385,7 +2451,7 @@ export function InvestmentFormModal({
         feeRateRaw: options?.feeRateRaw ?? feeRate,
         navRaw: nextNavRaw,
         refundRaw: nextRefundRaw,
-        refundEnabled: buyResultStatus === "refund",
+        refundEnabled,
       });
       nextFeeRaw = rateCalc.computedFee || "0";
       setFee(nextFeeRaw);
@@ -2406,7 +2472,7 @@ export function InvestmentFormModal({
       feeRaw: nextFeeRaw,
       refundRaw: nextRefundRaw,
       navRaw: nextNavRaw,
-      refundEnabled: buyResultStatus === "refund",
+      refundEnabled,
     });
     if (keepsTypedQuantity && !nextCalc.computedUnits) return true;
     setUnits(nextCalc.computedUnits);
@@ -2535,8 +2601,11 @@ export function InvestmentFormModal({
 
   function calculateUnitsAfterRefundChange(nextRefundRaw: string) {
     unitsEditedRef.current = false;
-    if (!recalculateBuyUnitsFromInputs({ refundRaw: nextRefundRaw, recalculateFeeFromRate: shouldRecalculateFeeFromRateForCurrentInputs() })) {
-      calculateBuyUnits(amount, fee, nextRefundRaw, nav, p(nextRefundRaw) > 0 || buyResultStatus === "refund", true);
+    // 退款金额本身决定是否按退款计算：本次输入有值就必须立刻生效，
+    // 不能等 buyResultStatus 下一次渲染，否则粘贴/一次填满时份额不会当场归零。
+    const refundEnabled = p(nextRefundRaw) > 0 || buyResultStatus === "refund";
+    if (!recalculateBuyUnitsFromInputs({ refundRaw: nextRefundRaw, refundEnabled, recalculateFeeFromRate: shouldRecalculateFeeFromRateForCurrentInputs() })) {
+      calculateBuyUnits(amount, fee, nextRefundRaw, nav, refundEnabled, true);
     }
   }
 
@@ -2969,6 +3038,14 @@ export function InvestmentFormModal({
       window.alert(t("fundUnitsReconcile.enterValidUnits"));
       return;
     }
+    // 退款额已覆盖全部本金（可购本金 ≤ 0）时，份额必须显式落成 0。编辑态若省掉
+    // fundUnits 字段，服务端会当成「不修改」保留旧份额，只有展示层按退款派生才
+    // 看着是 0，持仓汇总仍按旧份额计算。
+    const unitsMustBeCleared =
+      subtype === "buy" &&
+      buyResultStatus === "refund" &&
+      p(arrivalAmount) > 0 &&
+      investmentCalculation.confirmedBuyAmount - investmentCalculation.effectiveFee <= 0;
     const finalFee = investmentCalculation.effectiveFee;
     const finalFeeRate = p(feeRate);
     const currentMetalType = productType === "metal" ? selectedMetalType() : null;
@@ -3152,6 +3229,9 @@ export function InvestmentFormModal({
       }
       if (!isDividend(subtype) || subtype === "dividend_reinvest") {
         if (finalUnits > 0) formData.set("fundUnits", String(finalUnits));
+        // 空串 = 显式清零（服务端把「有该字段但值为空」解析为 null），
+        // 与创建态一致；字段缺失才是「不修改」。
+        else if (unitsMustBeCleared || userClearedUnits) formData.set("fundUnits", "");
       }
       if (shouldSubmitFundNavFields) {
         if (productType === "money") formData.set("fundNav", "1");
@@ -3172,6 +3252,76 @@ export function InvestmentFormModal({
       formData.set('arrivalDays', String(arrivalDays));
     }
     formData.set("tagIds", JSON.stringify(selectedTagIds));
+
+    // 编辑保存不等写库（2026-12-04 用户裁定）：先把新值落到本地行、立即关窗，
+    // 服务端动作在后台跑完再广播刷新；失败时回滚这一行并提示。
+    // 创建态保持原样（要等新 id、要支持「保存并继续」）。
+    if (mode === "edit" && editAction) {
+      const entryIdForPatch = String(editEntryId || submitEntry?.id || "");
+      const rollback = entryIdForPatch && onOptimisticEntryPatch
+        ? onOptimisticEntryPatch(entryIdForPatch, buildOptimisticEditPatch(formData))
+        : null;
+      setSubmitting(true);
+      setOpen(false);
+      void (async () => {
+        const refreshDetail = () => {
+          const accountIds = compactFinanceAccountIds([toAccountId, cashAccountId]);
+          recordRecentAccounts(accountIds);
+          dispatchFinanceDataChanged({ reason: "investment-save", accountIds });
+        };
+        // 写库被拒（业务拒绝 / 连不上）：把这一行退回原值，弹窗带着草稿重开并把原因写在窗口里。
+        const rejectWithDraft = (message: string) => {
+          rollback?.();
+          setSaveError(message);
+          // 用户已经自己重新打开过（表单已重置），就只提示原因，别再动窗口状态。
+          if (openStateRef.current) return;
+          reopenWithDraftRef.current = true;
+          setOpen(true);
+        };
+        try {
+          let res: { ok: true } | { ok: false; error: string } | null = null;
+          let lastError: unknown = null;
+          for (let attempt = 0; attempt <= EDIT_SAVE_RETRY_DELAYS_MS.length; attempt += 1) {
+            try {
+              res = await editAction(formData);
+              lastError = null;
+              break;
+            } catch (error) {
+              lastError = error;
+              if (attempt >= EDIT_SAVE_RETRY_DELAYS_MS.length) break;
+              console.warn(`[investment-edit] 写库失败，${EDIT_SAVE_RETRY_DELAYS_MS[attempt]}ms 后重试`, error);
+              await new Promise((resolve) => setTimeout(resolve, EDIT_SAVE_RETRY_DELAYS_MS[attempt]));
+            }
+          }
+          if (lastError) {
+            const reason = lastError instanceof Error && lastError.message ? `：${lastError.message}` : "";
+            rejectWithDraft(`${t("investForm.alert.saveFailed")}${reason}`);
+            requestAnimationFrame(refreshDetail);
+            return;
+          }
+          if (res && !res.ok) {
+            // 业务拒绝（对账锁定 / 份额超限 / 余额校验…）：重试结果不会变，直接把用户送回弹窗改。
+            rejectWithDraft(res.error);
+          }
+          if (confirmRuleBody) {
+            fetch("/api/v1/fund/confirm-days", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(confirmRuleBody),
+            }).catch(() => {});
+          }
+          requestAnimationFrame(refreshDetail);
+        } catch (err) {
+          const reason = err instanceof Error && err.message ? `：${err.message}` : "";
+          rejectWithDraft(`${t("investForm.alert.saveFailed")}${reason}`);
+          requestAnimationFrame(refreshDetail);
+        } finally {
+          setSubmitting(false);
+        }
+      })();
+      return;
+    }
+
     setSubmitting(true);
     try {
       const res = mode === "edit" && editAction ? await editAction(formData) : await createAction(formData);
@@ -3428,6 +3578,11 @@ export function InvestmentFormModal({
             </>
           )}
         >
+              {saveError ? (
+                <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs leading-relaxed text-red-700">
+                  {saveError}
+                </div>
+              ) : null}
               {isMetalExtractTab ? (
                 <MetalExtractFields
                   accountId={toAccountId}
@@ -3532,7 +3687,7 @@ export function InvestmentFormModal({
 
                   {subtype === "dividend_cash" && (
                     <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
-                      <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} />
+                      <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} extraTags={entry?.tags} excludeInactive={mode === "create"} />
                       <div className="space-y-1">
                         <div className="text-xs font-medium text-slate-600">{t("investForm.dividendCashAmount")}</div>
                         <CalcInput
@@ -3549,7 +3704,7 @@ export function InvestmentFormModal({
 
                   {subtype === "dividend_reinvest" && (
                     <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
-                      <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} />
+                      <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} extraTags={entry?.tags} excludeInactive={mode === "create"} />
                       <div className="space-y-1">
                         <div className="text-xs font-medium text-slate-600">{t("investForm.dividendReinvestUnits")}</div>
                         <CalcInput
@@ -4059,7 +4214,7 @@ export function InvestmentFormModal({
                       label={t("investForm.feeAmount")}
                       precision={2} />
                   </div>
-                  <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} />
+                  <EntryTagsField value={selectedTagIds} onChange={setSelectedTagIds} extraTags={entry?.tags} excludeInactive={mode === "create"} />
                 </div>
               )}
 

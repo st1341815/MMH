@@ -429,7 +429,9 @@ export function TableColumnFilter({
                     // 勾选框是**唯一的多选入口**：勾上＝纳入这一条，取消＝排除这一条。
                     // 候选值还没备齐时禁用：这时「排除它」会连没列出来的值一起排掉。
                     disabled={!optionsComplete}
-                    title={optionsComplete ? undefined : t("tableFilter.optionsLoading")}
+                    // [FORK] 去掉上游的原生 title：一处是原生 tooltip 会盖在 HintLayer 药丸上
+                    // （check:hints 守卫也不放行表格层 title），另一处是禁用态按钮本就收不到
+                    // pointer 事件、提示弹不出来；候选值未备齐的信息已由弹层顶部琥珀条统一表达。
                     onClick={(event) => {
                       event.stopPropagation();
                       toggleValue(value);

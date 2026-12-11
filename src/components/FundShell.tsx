@@ -1568,6 +1568,33 @@ export function FundShell(props: Props) {
     }
   }, [accountId, entryAssetKey, isWealthAccount, showAllRecords]);
 
+  /**
+   * 明细行编辑的乐观补丁：保存时先把这一行的新值落到本地，写库在后台完成。
+   * 返回回滚函数 —— 服务端拒绝 / 抛错时把整行恢复成打补丁前的快照。
+   * 成功后的派生数据（持仓成本、市值、逐笔余额）仍由 finance-changed 重新取。
+   */
+  const applyOptimisticEntryPatch = useCallback((entryId: string, patch: Record<string, unknown>) => {
+    let previous: any = null;
+    setLocalData((prev) => {
+      let changed = false;
+      const allEntries = prev.allEntries.map((entry: any) => {
+        if (String(entry?.id ?? "") !== entryId) return entry;
+        changed = true;
+        previous = entry;
+        return { ...entry, ...patch };
+      });
+      return changed ? { ...prev, allEntries } : prev;
+    });
+    return () => {
+      if (!previous) return;
+      const snapshot = previous;
+      setLocalData((prev) => ({
+        ...prev,
+        allEntries: prev.allEntries.map((entry: any) => (String(entry?.id ?? "") === entryId ? snapshot : entry)),
+      }));
+    };
+  }, []);
+
   const handleEntryNavFilled = useCallback((entry: any, data: { nav: number; confirmDate: string; units: number; arrivalDate?: string }) => {
     const code = entry.fundCode || fundCodeRef.current;
 
@@ -2614,7 +2641,8 @@ export function FundShell(props: Props) {
   });
 
   goFundPageRef.current = fundPager.goPage;
-  const paged = fundPager.slice(filteredByColumns);
+  // 移动端不提供翻页：整份列表交给卡片流滚动，否则只能看到第一页。
+  const paged = isMobileDevice ? filteredByColumns : fundPager.slice(filteredByColumns);
 
 
 
@@ -2776,7 +2804,10 @@ export function FundShell(props: Props) {
 
     dispatchFinanceDataChanged({ reason: "fund-batch-update" });
 
-    const message = t("stockPanel.updatedCount", { count: data.updatedCount ?? 0 });
+    const message = [
+      t("stockPanel.updatedCount", { count: data.updatedCount ?? 0 }),
+      data.skippedFeeUnsupported ? t("fundShell.batch.skippedFeeUnsupported", { count: data.skippedFeeUnsupported }) : "",
+    ].filter(Boolean).join(" ");
 
     // 净值日期换了，净值 / 份额还是旧口径：这里问一次是否按新日期重新取净值并重算份额。
     if (field !== "fundConfirmDate" || !fillNavAction) return message;
@@ -3462,6 +3493,7 @@ export function FundShell(props: Props) {
             allEntries={linkedCandidateEntries}
             createAction={createAction}
             editAction={editAction}
+            onOptimisticEntryPatch={applyOptimisticEntryPatch}
             fundUnitsDecimals={fundUnitsDecimals}
             hideTrigger
           />
@@ -3517,6 +3549,7 @@ export function FundShell(props: Props) {
       </div>
     );
   }, [
+    applyOptimisticEntryPatch,
     cashAccountSSOptions,
     cashAccounts,
     createAction,
@@ -4171,13 +4204,15 @@ export function FundShell(props: Props) {
 
             </div>
 
-            <div className="flex items-center gap-1">
+            {isMobileDevice ? null : (
+              <div className="flex items-center gap-1">
 
-              <span className="text-slate-300">|</span>
+                <span className="text-slate-300">|</span>
 
-              <DetailTablePaginationControls pager={fundPager} />
+                <DetailTablePaginationControls pager={fundPager} />
 
-            </div>
+              </div>
+            )}
           </div>
 
         </div>

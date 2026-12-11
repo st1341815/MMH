@@ -22,15 +22,18 @@ import {
   VERSION_CHECK_TIMEOUT_MS,
   callUpdater,
   compareReleaseVersions,
+  describeImageVersionFailure,
   getDeploymentTarget,
   getUpdaterConfig,
   inferRunningImageSource,
   isDockerEnvironment,
+  loadUpdateNotice,
   parseReleaseVersion,
   readLocalPackageJson,
   requestImageVersionSpeed,
   versionFromReleaseTag,
   type ImageSourceConfig,
+  type ImageVersionSpeedResult,
 } from "@/lib/server/system-update/service";
 
 export const runtime = "nodejs";
@@ -530,22 +533,6 @@ function getComparableShortCommit(value: string | undefined) {
   return commit.slice(0, 7);
 }
 
-type ImageVersionSpeedResult = {
-  source?: string;
-  image?: string;
-  ok?: boolean;
-  error?: string;
-  version?: {
-    digest?: string;
-    digestShort?: string;
-    revision?: string;
-    commit?: string;
-    created?: string;
-    message?: string;
-    version?: string;
-  };
-};
-
 function getImageVersionSourceOrder(imageSourceConfig: ImageSourceConfig | null) {
   const configuredSource = imageSourceConfig?.source || "auto";
   const customAppImage = imageSourceConfig?.customAppImage || "";
@@ -561,26 +548,9 @@ function getImageVersionSourceOrder(imageSourceConfig: ImageSourceConfig | null)
 }
 
 /**
- * 镜像检查失败的文案。DNS 故障要单独说清楚：实测里最常见的是
- * `dial tcp: lookup fnapp.floatingice.win on 127.0.0.11:53: i/o timeout`
- * （NAS 的 resolv.conf 失效 / 53 端口被拦），此时「检查失败」会让人以为是镜像或版本问题。
+ * 镜像检查失败的文案由 service 统一实现（设置页与通知栏共用一份），这里只取空结果
+ * 拼一句「没探测成」的说明，避免两处文案再次漂移。
  */
-function describeImageVersionFailure(
-  results: ImageVersionSpeedResult[],
-  sourceOrder: string[],
-  error?: unknown,
-) {
-  const raw = String(
-    results.map((result) => result?.error).find((message) => message) ||
-      (error instanceof Error ? error.message : error ? String(error) : ""),
-  ).trim();
-  const dnsFailed = /lookup |no such host|i\/o timeout|server misbehaving|name resolution|ECONNREFUSED/i.test(raw);
-  const summary = dnsFailed
-    ? "无法解析更新源域名（这台机器的 DNS 不可用）：请先恢复 NAS / 路由器的 DNS 解析，或在 docker-compose.yml 给 updater 增加 extra_hosts 指向镜像站 IP 后重启该容器，再重试。"
-    : `镜像版本检查失败或超时，已按顺序尝试：${sourceOrder.join("、")}`;
-  return raw ? `${summary}（原始错误：${raw.slice(0, 200)}）` : summary;
-}
-
 function getImageVersionFetchError(imageSourceConfig: ImageSourceConfig | null) {
   return describeImageVersionFailure([], getImageVersionSourceOrder(imageSourceConfig));
 }
@@ -725,6 +695,28 @@ export async function GET(req: NextRequest) {
     };
 
     let versionInfo = localOnlyVersionInfo;
+    // 通知栏已经查过一次远端版本（30 分钟缓存，和这里共用同一份 service），
+    // 进设置页时直接复用它的结论。用户在页面上点「刷新」才走下面的 check=1，
+    // 免得每开一次设置页就把镜像源测速 / GitHub 查询完整重跑一遍。
+    if (!checkRemote && deploymentTarget !== "windows") {
+      try {
+        const notice = await loadUpdateNotice();
+        if (notice.canCheck) {
+          versionInfo = {
+            ...versionInfo,
+            remoteVersion: notice.remoteVersion || versionInfo.remoteVersion,
+            remoteCommit: notice.remoteCommit || versionInfo.remoteCommit,
+            needsUpdate: notice.available,
+            canCheckUpdate: true,
+            fetchError: undefined,
+          };
+        } else if (notice.fetchError) {
+          versionInfo = { ...versionInfo, fetchError: notice.fetchError };
+        }
+      } catch {
+        // 通知栏判定失败不能挡住设置页读取本地版本与镜像源配置。
+      }
+    }
     if (checkRemote && dockerEnvironment) {
       const imageFallback = updaterEnabled
         ? await getImageVersionFallback(localOnlyVersionInfo, imageSourceConfig)

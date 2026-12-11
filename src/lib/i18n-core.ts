@@ -1,4 +1,11 @@
-// Pure i18n core: message catalogs + translate(). No "use client" so server components can import it.
+// Pure i18n core: the default (zh-CN) catalog, a runtime registry for the other
+// languages, and translate(). No "use client" so server components can import it.
+//
+// Only zh-CN is bundled into the client. en-US / ja-JP live in ./i18n/*.ts and
+// are handed to the client as a prop of I18nProvider by the root layout (per
+// request, so SSR and hydration agree), or pulled in by loadCatalog() after the
+// language is switched in 设置 → 显示. The server registers both once at startup
+// (src/lib/server/i18n-catalogs.ts) for server-rendered copy.
 import type { DisplayLanguage } from "@/lib/client/appPreferences";
 
 const I18N_MESSAGES = {
@@ -97,6 +104,9 @@ const I18N_MESSAGES = {
     "settings.feedback": "意见建议",
     "settings.sponsor": "赞助支持",
     "settings.catalogTitle": "系统设置",
+    "settings.searchPlaceholder": "搜索设置",
+    "settings.searchClear": "清除搜索",
+    "settings.searchNoResults": "没有匹配的设置",
     "settings.group.profile": "我的",
     "settings.group.profile.desc": "服务器、账簿、用户和当前会话",
     "settings.group.masterData": "基础资料",
@@ -2603,7 +2613,8 @@ const I18N_MESSAGES = {
     "txForm.amount": "金额",
     "txForm.voucherAmount": "券/包抵扣",
     "txForm.voucherAmountPlaceholder": "红包、优惠券等抵扣金额",
-    "txForm.actualPayment": "实际支付",
+    "txForm.totalAmount": "合计金额",
+    "txForm.paidAmount": "实付金额",
     "txForm.fixedAssetToggle": "固定资产",
     "txForm.foreignCurrencyToggle": "外币",
     "txForm.txnCurrency": "交易货币",
@@ -2686,7 +2697,8 @@ const I18N_MESSAGES = {
     "txForm.repayAccountRequired": "请选择被还款账户",
     "txForm.repayRowAmountInvalid": "每个资金账户的金额都必须大于 0",
     "txForm.repayRowDuplicate": "资金账户不能重复",
-    "txForm.repayRowsMismatch": "各资金账户金额合计必须等于还款金额",
+    "txForm.repayRowAccountRequired": "请选择第 {index} 个资金来源账户",
+    "txForm.repayRowsMismatch": "各资金账户金额加上券包抵扣必须等于还款金额",
     "txForm.repayAllocated": "已分配 {sum} / {total}",
     "txForm.swapAccounts": "互换账户",
     "txForm.swapAccountsTitle": "互换转出/转入账户",
@@ -3057,6 +3069,9 @@ const I18N_MESSAGES = {
     "detailView.noDate": "未设置日期",
     "detailView.noNote": "无备注",
     "detailView.runningBalance": "余额 {amount}",
+    "detailView.repayGroupLegs": "{count} 笔",
+    "detailView.expandRepayGroup": "展开这笔合并还款",
+    "detailView.collapseRepayGroup": "收起这笔合并还款",
     "detailView.alert.missingBusinessType": "这条记录缺少可自动建立关联的业务类型",
     "detailView.showMoneyIncome": "货基收益",
     "detailView.alert.missingBusinessId": "这条记录缺少业务记录 ID，无法自动建立关联",
@@ -3378,7 +3393,12 @@ const I18N_MESSAGES = {
     "invest.totalLabel": "合计",
     "invest.floatingRate": "浮盈率",
     "investments.title": "投资分账户",
+    "investments.otherTitle": "其他",
     "investments.summary": "共 {count} 个投资账户，{groupCount} 个所有人",
+    "investments.otherSummary": "共 {count} 个其他账户，{groupCount} 个所有人",
+    "investments.hideZeroHint": "仅影响本页投资账户列表，不改变上方合计。",
+    "investments.hiddenCount": "已隐藏 {count} 个零余额账户",
+    "investments.allHidden": "已隐藏 {count} 个零余额投资账户，取消勾选即可显示。",
     "investments.groupByOwner": "所有人",
     "investments.groupByInstitution": "机构",
     "investments.groupByNone": "不按所有人",
@@ -3692,6 +3712,9 @@ const I18N_MESSAGES = {
     "settings.tags.saving": "保存中...",
     "settings.tags.deleteFailed": "删除失败",
     "settings.tags.saveFailed": "保存失败",
+    "settings.tags.disable": "停用",
+    "settings.tags.enable": "启用",
+    "settings.tags.disabled": "已停用",
     "settings.tags.colorName.red": "红色",
     "settings.tags.colorName.orange": "橙色",
     "settings.tags.colorName.amber": "琥珀色",
@@ -3880,7 +3903,7 @@ const I18N_MESSAGES = {
     "wealthForm.selectProduct": "选择理财产品",
     "bondForm.selectProduct": "选择债券产品",
     "wealthForm.noProductClickAdd": "暂无产品，点击 + 新增",
-    "bondForm.noProductClickAdd": "暂无债券产品，点击 + 新增（类型已预置为城投债）",
+    "bondForm.noProductClickAdd": "暂无债券产品，点击 + 新增（类型已预置为债券）",
     "wealthForm.addProduct": "新增理财产品",
     "bondForm.addProduct": "新增债券产品",
     "bondForm.universalProduct": "通用（不限机构）",
@@ -4069,6 +4092,7 @@ const I18N_MESSAGES = {
     "fundShell.allRecords.wealth": "所有交易",
     "fundShell.amount.wealth": "入账/出账金额",
     "fundShell.batch.amountPlaceholder": "如 100、*2、+10、-5、/2",
+    "fundShell.batch.skippedFeeUnsupported": "{count} 条不支持批量改费率，已跳过",
     "fundShell.batch.refetchNavConfirm": "已修改 {count} 条的净值日期，是否按新日期重新获取净值并重算份额？",
     "fundShell.batch.refetchNavDone": "已按新净值日期重新获取 {count} 条的净值并重算份额",
     "fundShell.batch.refetchNavPartial": "已重新获取 {ok} 条，{failed} 条未取到净值",
@@ -4559,6 +4583,9 @@ const I18N_MESSAGES = {
     "entry.kind.bond": "债券",
     "entry.kind.bondRepoLend": "逆回购借出",
     "entry.kind.bondRepoRedeem": "逆回购回款",
+    "entry.kind.bondRepoInterest": "逆回购利息",
+    "entry.kind.bondRepoWriteOff": "逆回购核销",
+    "entry.kind.bondRepo": "逆回购",
     "entry.kind.deposit": "存款",
     "entry.kind.depositBuy": "存款存入",
     "entry.kind.depositRedeem": "存款取出",
@@ -4733,6 +4760,9 @@ const I18N_MESSAGES = {
     "editBill.invalidAmount": "请输入有效金额",
     "editBill.unlockReset": "解锁并恢复自动计算",
     "entryRowActions.deleteConfirm": "确认删除这条记录吗？删除后可使用左侧栏的撤销按钮恢复。",
+    "entryRowActions.deleteRepayGroupTitle": "删除合并还款",
+    "entryRowActions.deleteRepayGroupConfirm": "这笔合并还款由 {count} 笔资金来源转账组成，删除后信用卡与各资金账户两边会同时消失。删除后可使用左侧栏的撤销按钮恢复。",
+    "entryRowActions.deleteRepayGroupConfirmVoucher": "这笔合并还款由 {count} 笔资金来源转账组成，删除后信用卡与各资金账户两边会同时消失，券包抵扣记录也会一并删除。删除后可使用左侧栏的撤销按钮恢复。",
     "entryRowActions.deleteFailed": "删除失败",
     "entryRowActions.timeout": "请求超时：删除接口无响应",
     "fillNav.fetchFailed": "获取失败",
@@ -5282,12 +5312,12 @@ const I18N_MESSAGES = {
     "sidebar.action.combinedRepayRowsRequired": "请至少填写一个资金账户和金额",
     "sidebar.action.combinedRepayRowLimit": "合并还款最多允许三个资金账户",
     "sidebar.action.combinedRepaySameAccount": "资金账户不能重复，也不能与被还款账户相同",
-    "sidebar.action.combinedRepayAmountMismatch": "各资金账户金额合计必须等于还款金额",
+    "sidebar.action.combinedRepayAmountMismatch": "各资金账户金额加上券包抵扣必须等于还款金额",
     "sidebar.action.combinedRepayTargetNotLiability": "被还款账户只能是信用卡、贷款或往来款账户",
     "sidebar.action.combinedRepayFundingNotCash": "资金账户只能是现金、借记卡或电子钱包",
     "sidebar.action.investmentNoIncomeExpense": "贷款、定期存款、基金资金、股票资金和基金/理财账户不参与收支记账",
     "sidebar.action.installmentCreditCardOnly": "只有信用卡支出可以设置分期",
-    "sidebar.action.installmentAmountInvalid": "分期金额必须大于 0，且不能超过本笔实际支付金额（金额 − 券/包抵扣）",
+    "sidebar.action.installmentAmountInvalid": "分期金额必须大于 0，且不能超过本笔实付金额",
     "sidebar.action.installmentRateTypeInvalid": "分期费率类型不正确",
     "sidebar.action.installmentPrincipalsInvalid": "每期本金合计必须等于分期金额，且期数要与分期期数一致",
     "sidebar.action.creditCardMissingBillingDay": "信用卡账户缺少账单日，无法计算分期账期",
@@ -5936,6 +5966,7 @@ const I18N_MESSAGES = {
   "settings.display.groupByOwner": "按所有人",
     "settings.display.mergeConsolidatedCreditCards": "合并账单信用卡合并显示",
     "settings.display.mergeConsolidatedCreditCardsDesc": "开启后，同一所有人在同一机构下的合并账单信用卡在左侧只显示一条「机构·信用卡」，余额按该账单计一次；独立账单的卡片仍逐张显示。",
+    "settings.display.mergeConsolidatedCreditCardsDescMobile": "开启后，同一所有人在同一机构下的合并账单信用卡在账户列表中只显示一条「机构·信用卡」，余额按该账单计一次；独立账单的卡片仍逐张显示。",
     "settings.display.accountDropdownGroupBy": "账户下拉分组方式",
   "settings.display.accountDropdownGroupByDesc": "记账、导入、报表里的账户下拉按哪种维度分表头。默认「按所有人」，与历史行为一致。",
     "settings.display.hideZero": "隐藏零余额账户",
@@ -6268,6 +6299,7 @@ const I18N_MESSAGES = {
     "settings.systemUpdate.dockerUpdaterManualHint": "或者只手动更新一次（网页更新不可用时）：",
     "settings.systemUpdate.dockerUpdaterImageSourceHint": "若 pull 提示找不到镜像或 404，请把 .env 里的 MMH_APP_IMAGE / MMH_UPDATER_IMAGE 换成可用镜像源，例如 ghcr.nju.edu.cn/frankluise5220/mmh:latest。",
     "settings.systemUpdate.cannotCheckRemote": "暂时无法确认远端版本，请点击上方刷新。",
+    "settings.systemUpdate.checkingRemote": "正在确认远端版本…",
     "settings.systemUpdate.willPullImage": "将拉取应用镜像并重启服务",
     "settings.systemUpdate.willUpdateTo": "将更新到 {version}",
     "settings.systemUpdate.update": "更新",
@@ -6943,6 +6975,8 @@ const I18N_MESSAGES = {
     "regularInvest.client.status.completed": "已完成",
     "regularInvest.client.status.balanceBlocked": "执行失败",
     "regularInvest.client.status.balanceBlockedHint": "余额不足，该计划任务执行失败；点「立即执行」可忽略余额强行生成",
+    "regularInvest.client.status.restart": "重新开始",
+    "regularInvest.client.status.restartHint": "把下次执行日改为今天，从今天重新开始（不回补历史周期）",
     "regularInvest.client.column.taskContent": "计划名称",
     "regularInvest.client.column.nextRun": "下次执行",
     "regularInvest.client.column.executedCount": "已执行次数",
@@ -6998,6 +7032,7 @@ const I18N_MESSAGES = {
     "regularInvest.client.empty": "暂无计划任务",
     "regularInvest.client.toolbarSummary": "共 {total} 个计划，{active} 个执行中",
     "regularInvest.client.overdue": "待执行 {count}",
+    "regularInvest.client.overdueFilterHint": "点击仅看待执行计划，再点恢复",
     "regularInvest.client.hideEnded": "不显示已结束计划",
     "regularInvest.client.sourceFilter.all": "全部",
     "regularInvest.client.sourceFilter.user": "用户计划任务",
@@ -7053,7 +7088,7 @@ const I18N_MESSAGES = {
     "regularInvest.client.loanDelete.confirmCascade": "删除该计划任务会将关联的贷款「{loan}」和还款表一起删除（还款记录不会删）。\n确定删除？",
     "regularInvest.client.loanDelete.confirmNoLoan": "该计划任务并无关联的贷款明细，可放心删除；已生成的还款记录会保留。\n确定删除「{name}」？",
     "regularInvest.client.systemDelete.confirmDeposit": "该计划任务仍关联着存单「{name}」（存单在存款账户中仍在，已取回也算）。\n删除会同时删除这笔存单及其全部关联记录（存入、生息、取息）。\n确定删除？",
-    "regularInvest.client.systemDelete.confirmBond": "该计划任务仍关联着城投债「{name}」，删除会同时删除这笔债单及其理财明细（已生成的记录不会删）。\n确定删除？",
+    "regularInvest.client.systemDelete.confirmBond": "该计划任务仍关联着债券「{name}」，删除会同时删除这笔债单及其理财明细（已生成的记录不会删）。\n确定删除？",
     "regularInvest.client.systemDelete.confirmOrphan": "该计划任务并无关联明细，可放心删除；已生成的记录会保留。\n确定删除「{name}」？",
     "regularInvest.client.systemDelete.sourceNameFallback": "关联明细",
     "regularInvest.client.systemDelete.chooseTitle": "删除计划任务",
@@ -7067,7 +7102,7 @@ const I18N_MESSAGES = {
     "regularInvest.client.systemDelete.chooseCancel": "取消",
     "regularInvest.client.systemDelete.confirmDeleteGenerated": "将删除该计划任务和它生成的 {count} 条取息记录（利息收入、转账等）。存单不受影响。\n确定删除？",
     "regularInvest.client.systemDelete.keepSourceDeposit": "仅删除计划任务，存单与已生成的记录都会保留。\n确定删除？",
-    "regularInvest.client.systemDelete.keepSourceBond": "仅删除计划任务，城投债「{name}」及其理财明细会保留。\n注意：债单未了结，系统会在下次启动时重新生成该计划任务。\n确定删除？",
+    "regularInvest.client.systemDelete.keepSourceBond": "仅删除计划任务，债券「{name}」及其理财明细会保留。\n注意：债单未了结，系统会在下次启动时重新生成该计划任务。\n确定删除？",
     "regularInvest.client.systemDelete.keepSourceLoan": "仅删除计划任务，贷款「{loan}」及其账户、还款记录会保留。\n注意：贷款未结清，系统会重新生成该计划任务。\n确定删除？",
     "regularInvest.client.systemDelete.keepSourceOrphan": "仅删除计划任务，关联的业务记录会保留。\n确定删除「{name}」？",
     "regularInvest.client.editDateDialog.title": "修改交易明细日期",
@@ -7087,6 +7122,10 @@ const I18N_MESSAGES = {
     "mobileRefresh.refreshing": "正在刷新",
     "mobileRegularInvest.updateFailed": "更新计划失败",
     "mobileRegularInvest.planCount": "{count} 个计划",
+    "mobileRegularInvest.planList": "计划列表",
+    "mobileRegularInvest.groupByType": "按类型",
+    "mobileRegularInvest.groupByAccount": "按目标账户",
+    "mobileRegularInvest.groupPerPeriodTotal": "每期合计",
     "mobileRegularInvest.status.unknown": "未知",
     "mobileRegularInvest.noTargetAccount": "未设置目标账户",
     "mobileRegularInvest.pausePlan": "暂停计划",
@@ -7114,9 +7153,12 @@ const I18N_MESSAGES = {
     "mobileInvestments.hideZero": "隐藏零值",
     "mobileInvestments.cost": "成本",
     "mobileInvestments.accountCards": "投资账户",
-    "mobileInvestments.accountDetailHint": "点选基金查看曲线和交易明细",
+    "mobileInvestments.groupByType": "按类型",
+    "mobileInvestments.groupByInstitution": "按机构",
+    "mobileInvestments.accountDetailHint": "点基金进入详情页，查看净值曲线和交易明细",
     "mobileInvestments.fullWorkspace": "完整工作台",
     "mobileInvestments.noFundDetail": "该账户暂无基金持仓或交易明细",
+    "mobileInvestments.noPositions": "该账户暂无持仓记录",
     "mobileInvestments.holdings": "持仓",
     "mobileInvestments.cleared": "清仓",
     "mobileInvestments.historicalProfitShort": "历史",
@@ -7131,7 +7173,32 @@ const I18N_MESSAGES = {
     "mobileInvestments.chart": "基金曲线",
     "mobileInvestments.navWithValue": "净值 {value}",
     "mobileInvestments.unitsWithValue": "份额 {value}",
+    "mobileFundDetail.back": "返回",
+    "mobileFundDetail.holdingProfit": "持有收益",
+    "mobileFundDetail.clearedProfit": "清仓收益",
+    "mobileFundDetail.latestNav": "最新净值",
+    "mobileFundDetail.navTrend": "净值走势",
+    "mobileFundDetail.nav": "净值",
+    "mobileFundDetail.range1m": "近1月",
+    "mobileFundDetail.range3m": "近3月",
+    "mobileFundDetail.range6m": "近6月",
+    "mobileFundDetail.range1y": "近1年",
+    "mobileFundDetail.range3y": "近3年",
+    "mobileFundDetail.rangeLowHigh": "低 {low} / 高 {high}",
+    "mobileFundDetail.loading": "正在加载净值…",
+    "mobileFundDetail.chartError": "净值数据获取失败，显示的是本地已有的数据",
+    "mobileFundDetail.positionInfo": "持仓信息",
+    "mobileFundDetail.units": "持有份额",
+    "mobileFundDetail.avgCost": "成本单价",
+    "mobileFundDetail.pendingCost": "在途金额",
+    "mobileFundDetail.clearedSummary": "清仓信息",
+    "mobileFundDetail.firstDate": "首笔日期",
+    "mobileFundDetail.clearedDate": "清仓日期",
+    "mobileFundDetail.buyAmount": "买入金额",
+    "mobileFundDetail.redeemAmount": "赎回金额",
+    "mobileFundDetail.accountLine": "所属账户：{account}",
     "mobileNav.overview": "总览",
+    "mobileNav.accounts": "资金",
     "mobileNav.ariaLabel": "移动端导航",
     "mobileNav.profile": "我的",
     "mobileTxForm.loadFailed": "读取流水失败",
@@ -22598,10 +22665,58 @@ const I18N_MESSAGES = {
 
 export type I18nKey = keyof typeof I18N_MESSAGES["zh-CN"];
 
-export function translate(language: DisplayLanguage, key: string, params?: Record<string, string | number>) {
+export type Catalog = Record<string, string>;
+
+/**
+ * en-US / ja-JP catalogs. On the server they are registered once per process by
+ * src/lib/server/i18n-catalogs.ts (all languages, so `translate(language, …)` is
+ * always right); on the client they are cached here the first time a language is
+ * loaded, so switching back and forth does not refetch.
+ */
+const RUNTIME_CATALOGS: Record<string, Catalog> = {};
+
+export function registerCatalog(language: DisplayLanguage, messages: Catalog) {
+  RUNTIME_CATALOGS[language] = messages;
+}
+
+export function getCatalog(language: DisplayLanguage): Catalog | undefined {
+  return RUNTIME_CATALOGS[language];
+}
+
+/**
+ * Pull one non-default catalog in. Each catalog is its own async chunk, so the
+ * client only ever downloads the language the user picked in settings.
+ */
+export async function loadCatalog(language: DisplayLanguage): Promise<Catalog | undefined> {
+  if (language === "zh-CN") return undefined;
+  const cached = RUNTIME_CATALOGS[language];
+  if (cached) return cached;
+  // `module` is a reserved name for the Next.js linter; keep the local binding
+  // explicit to avoid that rule firing.
+  const loadedModule =
+    language === "ja-JP"
+      ? await import("@/lib/i18n/ja-JP")
+      : language === "en-US"
+        ? await import("@/lib/i18n/en-US")
+        : null;
+  if (!loadedModule) return undefined;
+  RUNTIME_CATALOGS[language] = loadedModule.default;
+  return loadedModule.default;
+}
+
+/**
+ * Translate against an explicit catalog (the one the provider received as a
+ * prop). Missing keys — en-US / ja-JP are not complete mirrors of zh-CN — fall
+ * back to the Chinese source string, which is what the badges used to do.
+ */
+export function translateFrom(catalog: Catalog | null | undefined, key: string, params?: Record<string, string | number>) {
   const typedKey = key as I18nKey;
-  const template = I18N_MESSAGES[language]?.[typedKey] ?? I18N_MESSAGES["zh-CN"][typedKey] ?? key;
+  const template = catalog?.[key] ?? I18N_MESSAGES["zh-CN"][typedKey] ?? key;
   if (!params) return template;
   if (typeof template !== "string") return template;
   return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match));
+}
+
+export function translate(language: DisplayLanguage, key: string, params?: Record<string, string | number>) {
+  return translateFrom(RUNTIME_CATALOGS[language], key, params);
 }
