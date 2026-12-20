@@ -26,6 +26,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const storeChangelog = require("./store-changelog.cjs");
+const { usesExternalNode } = require("./lib/release-version.cjs");
 
 const FIXED_CATEGORIES = [
   "影音娱乐", "系统工具", "编程开发", "AI赋能", "生活服务",
@@ -38,13 +39,6 @@ const ASSET_SUFFIX = { x86: "x86_64", arm: "arm64" };
 // 不内置 Node.js 22，靠应用中心装 nodejs_v22）。这个脚本会回填历史版本，
 // 所以资产名必须按版本切换：0.1.87 及以后带 `-external-node`，更早的版本
 // 资产仍是 bundled（无后缀），否则重跑回填会让旧条目找不到资产、sha256/size 变空。
-const EXTERNAL_NODE_SINCE_PATCH = 87;
-
-function usesExternalNode(version) {
-  const match = /^0\.1\.(\d+)$/.exec(String(version || "").trim());
-  return Boolean(match) && Number(match[1]) >= EXTERNAL_NODE_SINCE_PATCH;
-}
-
 function fnosAssetSuffix(version, arch) {
   const base = ASSET_SUFFIX[arch];
   return usesExternalNode(version) ? `${base}-external-node` : base;
@@ -62,11 +56,13 @@ function readPackageJson() {
 }
 
 // 与 scripts/bump-release-version.cjs 的 fnosDownloadUrls() 保持同一套地址约定。
+// 2026-12-19：arm64 直链改走 Gitee Release 镜像（国内下载更快）；x86 仍走 VPS 直链，
+// VPS 拉包也优先从 Gitee 取（scripts/upload-gitee-release.cjs + gitee-release-mirror.yml）。
 function fnosPackages(repo, version) {
   return {
     x86: { download_url: `http://fnapp.floatingice.win/apps/mmh-${version}.fpk` },
     arm: {
-      download_url: `https://github.com/${repo}/releases/download/v${version}/mmh-fnos-v${version}-${fnosAssetSuffix(version, "arm")}.fpk`,
+      download_url: `https://gitee.com/${repo}/releases/download/v${version}/mmh-fnos-v${version}-${fnosAssetSuffix(version, "arm")}.fpk`,
     },
   };
 }

@@ -2,9 +2,11 @@ import { FundSubtype, TransactionType } from "@prisma/client";
 
 import { prisma } from "@/lib/db/prisma";
 import { normalizeCurrency } from "@/lib/currency";
+import { formatDateUtc, parseDateInputToUtc, parseDateTimeInputToUtc } from "@/lib/date-utils";
 import { resolveCategorySnapshot } from "@/lib/default-categories";
 import { getInvestmentCategoryName } from "@/lib/investment-category";
 import { recalcWealthPositions } from "@/lib/wealth-position";
+import { estimateRepoInterest, repoLendLegAmount, repoLendLegRealizedProfit, repoOccupiedDays, stripRepoNotePrefix } from "@/lib/repo";
 import {
   applyEntryChangesToAccountBalances,
   BALANCE_ENTRY_SELECT,
@@ -14,6 +16,7 @@ import { ensureBondPlansForLot } from "@/lib/server/bond-plan-tasks";
 import { invalidateCreditCardCycleCacheForAccountIds } from "@/lib/server/credit-card-cycle-cache";
 import { attachEntryTags } from "@/lib/server/entry-tags";
 import { upsertEntryBusinessCashFlowLink } from "@/lib/server/entry-business-link";
+import { getHouseholdPreferences } from "@/lib/server/household-preferences";
 import { revalidateAfterFundShellChange } from "@/lib/server/revalidate";
 import { resolveOrCreateWealthAccount } from "@/lib/server/wealth-account";
 
@@ -104,7 +107,7 @@ export function bondEntryInputFromFormData(
   const subtype = validSubtypes.includes(subtypeRaw as FundSubtype) ? (subtypeRaw as FundSubtype) : FundSubtype.buy;
   const amount = Math.abs(bondMoney(formData.get("amount")));
   const dateText = String(formData.get("date") ?? "").trim();
-  const date = dateText && !Number.isNaN(new Date(dateText).getTime()) ? new Date(dateText) : new Date();
+  const date = parseDateTimeInputToUtc(dateText) ?? new Date();
   const termDaysRaw = Number.parseInt(String(formData.get("bondTermDays") ?? ""), 10);
   const arrivalAmount = bondMoney(formData.get("fundArrivalAmount"));
   const isCashIn = CASH_IN_SUBTYPES.has(subtype);
@@ -146,6 +149,44 @@ export function bondEntryInputFromFormData(
 
 function isBondCashInSubtype(subtype: string) {
   return CASH_IN_SUBTYPES.has(subtype);
+}
+
+/**
+ * 现金流分录（资金腿）金额，带符号。
+ *
+ * - 核销没有现金流动，只单边扣减债券账户；
+ * - 回款/付息按实际到账；
+ * - 买入/借出按资金账户实扣金额出账。逆回购的手续费是券商在借出时直接扣的
+ *   现金（与股票买入、场外基金申购「本金 + 费用」一致），所以资金腿 = 本金 + 手续费；
+ *   存单本金仍记在 bondTransaction.grossAmount，不因手续费改口径。
+ */
+function bondCashLegAmount(input: BondEntryInput, isRepo: boolean) {
+  if (input.subtype === FundSubtype.write_off) return -input.amount;
+  if (isBondCashInSubtype(input.subtype)) return Math.abs(input.arrivalAmount ?? input.amount);
+  if (!isRepo) return -input.amount;
+  // 逆回购借出腿金额 = −(本金 + 手续费)：规则源在 lib/repo 的 repoLendLegAmount，
+  // 与批量改手续费共用，改口径两边同时生效。
+  return repoLendLegAmount(input.amount, input.fee);
+}
+
+/**
+ * 逆回购每条现金流腿的「已实现收益」（2026-12-14 口径）。
+ *
+ * 手续费不是从回款利息里偷偷扣掉，而是记在**借出那条支出腿**上当作负收益
+ * （−fee）；利息记在**回款那条收入腿**上当作正收益（+interest）。两笔金额
+ * 各自独立、在明细里一眼可见，汇总净收益 = 利息 − 手续费。
+ *
+ * 收益写在两个地方、口径必须一致：
+ *   - TxRecord.realizedProfit：报表 / 投资收益统计 / 明细「已实现收益」列读它；
+ *   - BondTransaction.realizedProfit：逆回购页签的存单投影读它。
+ *
+ * 普通债券/理财/存款不走这里（返回 null），保持各自的原有口径，避免误伤。
+ */
+function repoLegRealizedProfit(input: BondEntryInput, isRepo: boolean): number | null {
+  if (!isRepo) return null;
+  if (input.subtype === FundSubtype.buy) return repoLendLegRealizedProfit(input.fee);
+  if (isBondCashInSubtype(input.subtype)) return Math.max(0, input.interest ?? 0);
+  return null;
 }
 
 /** 债券现金流备注：债券自己的动作文案，不借用理财口径，也不含份额。 */
@@ -339,7 +380,8 @@ export async function createBondEntry(input: BondEntryInput): Promise<{
       ? await resolveCategorySnapshot(tx, input.householdId, { categoryName: investmentCategoryName, type: "investment" })
       : null;
     // 核销无现金流动：单边记录，债券账户余额直接扣减核销额。
-    const signedCashAmount = isWriteOff ? -input.amount : isCashIn ? Math.abs(input.arrivalAmount ?? input.amount) : -input.amount;
+    const signedCashAmount = bondCashLegAmount(input, isRepo);
+    const legRealizedProfit = repoLegRealizedProfit(input, isRepo);
     const cashNote = buildBondCashFlowNote({
       action: input.subtype,
       productName: productRef.name,
@@ -371,6 +413,7 @@ export async function createBondEntry(input: BondEntryInput): Promise<{
         bondArrivalDate: input.arrivalDate ?? null,
         bondConfirmDate: isCashIn ? (input.arrivalDate ?? input.date) : null,
         bondFee: input.fee ?? null,
+        realizedProfit: legRealizedProfit,
       },
     });
 
@@ -406,13 +449,15 @@ export async function createBondEntry(input: BondEntryInput): Promise<{
         interest: input.interest ?? null,
         fee: input.fee ?? null,
         annualRate: input.annualRate ?? null,
-        realizedProfit: input.subtype === FundSubtype.dividend_cash
+        // 逆回购收益按腿记：借出腿 = −手续费，回款腿 = +利息（见 repoLegRealizedProfit）。
+        // 非逆回购保持原口径：付息行记利息，赎回行记利息−费用，核销行记 −金额。
+        realizedProfit: legRealizedProfit ?? (input.subtype === FundSubtype.dividend_cash
           ? (input.interest ?? input.amount)
           : isCashIn
             ? (input.interest ?? 0) - Math.max(0, input.fee ?? 0)
             : isWriteOff
               ? -input.amount
-              : null,
+              : null),
         note: input.note || null,
       },
     });
@@ -480,6 +525,10 @@ export async function editBondEntry(input: BondEntryInput): Promise<{
 
   const touchedAccountIds = new Set<string>();
   let previousCashEntry: EntryBalanceChange["previous"] = null;
+  // 逆回购「借出腿 + 到期回款腿」是一张存单：改条款时回款腿一起重算，
+  // 这里留住它改前的余额快照（与借出腿一并重折）。
+  let repoRedeemEntryId: string | null = null;
+  let repoRedeemPrevious: EntryBalanceChange["previous"] = null;
   // 逆回购不生成债券付息计划：先按原行标记，事务内确认后再决定是否刷新计划行。
   let isRepoEdit = false;
   const result = await prisma.$transaction(async (tx) => {
@@ -534,7 +583,8 @@ export async function editBondEntry(input: BondEntryInput): Promise<{
     const investmentCategory = investmentCategoryName
       ? await resolveCategorySnapshot(tx, input.householdId, { categoryName: investmentCategoryName, type: "investment" })
       : null;
-    const signedCashAmount = isWriteOff ? -input.amount : isCashIn ? Math.abs(input.arrivalAmount ?? input.amount) : -input.amount;
+    const signedCashAmount = bondCashLegAmount(input, isRepo);
+    const legRealizedProfit = repoLegRealizedProfit(input, isRepo);
     const cashNote = buildBondCashFlowNote({
       action: input.subtype,
       productName: productRef.name,
@@ -571,6 +621,7 @@ export async function editBondEntry(input: BondEntryInput): Promise<{
           bondArrivalDate: input.arrivalDate ?? null,
           bondConfirmDate: isCashIn ? (input.arrivalDate ?? input.date) : null,
           bondFee: input.fee ?? null,
+          realizedProfit: legRealizedProfit,
         },
       });
     }
@@ -602,16 +653,136 @@ export async function editBondEntry(input: BondEntryInput): Promise<{
         interest: input.interest ?? null,
         fee: input.fee ?? null,
         annualRate: input.annualRate ?? null,
-        realizedProfit: input.subtype === FundSubtype.dividend_cash
+        // 逆回购收益按腿记：借出腿 = −手续费，回款腿 = +利息（见 repoLegRealizedProfit）。
+        realizedProfit: legRealizedProfit ?? (input.subtype === FundSubtype.dividend_cash
           ? (input.interest ?? input.amount)
           : isCashIn
             ? (input.interest ?? 0) - Math.max(0, input.fee ?? 0)
             : isWriteOff
               ? -input.amount
-              : null,
+              : null),
         note: input.note || null,
       },
     });
+
+    // 逆回购存单已回款时，改本金/年化/日期必须同步重算回款腿：回款金额＝本金＋利息、
+    // 利息按新的占款天数重算，否则借出与回款两条腿立刻对不上（2026-12-14 用户裁定：
+    // 「既然两边是关联的，就应该可以直接在这个界面修改」）。
+    if (isRepo && isLot) {
+      const redeemRow = await tx.bondTransaction.findFirst({
+        where: {
+          householdId: input.householdId,
+          sourceBondTransactionId: existing.id,
+          action: FundSubtype.redeem,
+          deletedAt: null,
+        },
+        select: {
+          id: true,
+          cashEntryId: true,
+          cashAccountId: true,
+          tradeDate: true,
+          arrivalDate: true,
+          confirmDate: true,
+        },
+      });
+      if (redeemRow) {
+        const redeemEntry = redeemRow.cashEntryId
+          ? await tx.txRecord.findUnique({
+              where: { id: redeemRow.cashEntryId },
+              select: { reconciledAt: true, note: true },
+            })
+          : null;
+        const previousArrivalKey = formatDateUtc(
+          redeemRow.arrivalDate ?? redeemRow.confirmDate ?? redeemRow.tradeDate,
+        );
+        const previousMaturityKey = existing.maturityDate ? formatDateUtc(existing.maturityDate) : "";
+        const nextMaturityKey = input.maturityDate ? formatDateUtc(input.maturityDate) : "";
+        // 原本就按到期日回款（到期自动回款）时跟着新到期日走；手动挑过回款日的不动。
+        const arrivalKey =
+          nextMaturityKey && previousMaturityKey && previousArrivalKey === previousMaturityKey
+            ? nextMaturityKey
+            : previousArrivalKey;
+        const nextCashAccountId = cashAcc?.id ?? existing.cashAccountId ?? null;
+        const previousRate = existing.annualRate == null ? null : Number(existing.annualRate);
+        const nextRate = input.annualRate ?? null;
+        // 只改备注 / 不动条款时不碰回款腿，避免把用户手改过的实收利息冲掉。
+        const termsChanged =
+          Number(existing.grossAmount ?? 0) !== Number(input.amount) ||
+          previousRate !== nextRate ||
+          formatDateUtc(existing.tradeDate) !== formatDateUtc(input.date) ||
+          previousMaturityKey !== nextMaturityKey ||
+          (existing.termDays ?? null) !== (input.termDays ?? null) ||
+          (redeemRow.cashAccountId ?? null) !== nextCashAccountId;
+        const arrivalDate = parseDateInputToUtc(arrivalKey);
+        if (arrivalDate && termsChanged) {
+          // 只改手续费/备注时不动回款腿，所以对账锁也只拦「真的要改回款」的情况。
+          if (redeemEntry?.reconciledAt) {
+            throw new Error("回款记录已对账锁定，需先解除对账才能修改存单");
+          }
+          const occupiedDaysMode = (await getHouseholdPreferences(input.householdId)).repoOccupiedDaysMode;
+          const occupiedDays =
+            repoOccupiedDays(formatDateUtc(input.date), arrivalKey, input.termDays, occupiedDaysMode) ||
+            (input.termDays ?? 1);
+          const interest = estimateRepoInterest({
+            principal: input.amount,
+            annualRate: input.annualRate,
+            occupiedDays,
+          });
+          const arrivalAmount = Number((input.amount + interest).toFixed(2));
+          await tx.bondTransaction.update({
+            where: { id: redeemRow.id },
+            data: {
+              accountId: bondAcc.id,
+              cashAccountId: nextCashAccountId,
+              productName: productRef.name,
+              grossAmount: input.amount,
+              tradeDate: arrivalDate,
+              confirmDate: arrivalDate,
+              arrivalDate,
+              arrivalAmount,
+              interest: interest > 0 ? interest : null,
+              fee: null,
+              annualRate: input.annualRate ?? null,
+              termDays: input.termDays ?? existing.termDays ?? null,
+              realizedProfit: interest,
+            },
+          });
+          if (redeemRow.cashEntryId) {
+            repoRedeemEntryId = redeemRow.cashEntryId;
+            repoRedeemPrevious = await tx.txRecord.findUnique({
+              where: { id: redeemRow.cashEntryId },
+              select: BALANCE_ENTRY_SELECT,
+            });
+            // 备注里的品种名带占款天数（改日期会变），按新名字重拼，用户自己写的部分保留。
+            const redeemUserNote = stripRepoNotePrefix(redeemEntry?.note, existing.productName);
+            await tx.txRecord.update({
+              where: { id: redeemRow.cashEntryId },
+              data: {
+                date: arrivalDate,
+                accountId: bondAcc.id,
+                accountName: bondAcc.name,
+                toAccountId: nextCashAccountId,
+                toAccountName: cashAcc?.name ?? null,
+                amount: arrivalAmount,
+                currency: cashAcc?.currency ?? bondAcc.currency ?? "CNY",
+                note: buildBondCashFlowNote({
+                  action: FundSubtype.redeem,
+                  productName: productRef.name,
+                  userNote: redeemUserNote,
+                  instrumentKind: "repo",
+                }),
+                bondName: productRef.name,
+                bondAnnualRate: input.annualRate ?? null,
+                bondInterest: interest > 0 ? interest : null,
+                bondArrivalDate: arrivalDate,
+                bondConfirmDate: arrivalDate,
+                realizedProfit: interest,
+              },
+            });
+          }
+        }
+      }
+    }
 
     if (cashEntryId) {
       await upsertEntryBusinessCashFlowLink(tx, {
@@ -643,6 +814,7 @@ export async function editBondEntry(input: BondEntryInput): Promise<{
   }
   await applyEntryChangesToAccountBalances([
     { entryId: result.cashEntryId, previous: previousCashEntry },
+    ...(repoRedeemEntryId ? [{ entryId: repoRedeemEntryId, previous: repoRedeemPrevious }] : []),
   ]).catch(() => {});
   await invalidateCreditCardCycleCacheForAccountIds(Array.from(touchedAccountIds)).catch(() => {});
   if (result.lotId && !isRepoEdit) {

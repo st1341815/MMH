@@ -25,6 +25,8 @@ import { REQUIRED_FIELD_CLASS } from "@/lib/client/required-field";
 import { getColorSchemeFromCookie, pnlClassFromRedUp } from "@/lib/client/colors";
 import { showConfirmDialog } from "@/lib/client/confirm-dialog";
 import { compactFinanceAccountIds, dispatchFinanceDataChanged } from "@/lib/client/refresh";
+import { runBackgroundCommit } from "@/lib/client/background-commit";
+import { showToast } from "@/lib/client/confirm-dialog";
 import { isEntryConversionRequest } from "@/lib/client/entry-conversion";
 import { useResetEntryModalReconciledReadOnlyOnClose } from "@/lib/client/entryModalLock";
 import { useCloseOnNavigation } from "@/lib/client/useCloseOnNavigation";
@@ -32,6 +34,7 @@ import { addTradingDaysUtc, countTradingDaysUtc, todayDateLocalYmd } from "@/lib
 import { findLinkedEntries, type RefundLinkableEntry } from "@/lib/fund/refund-link";
 import { formatFundUnitsValue, resolveQuantityDecimals, roundFundUnits } from "@/lib/fund/unit-precision-core";
 import { MONEY_FUND_NAV } from "@/lib/fund/moneyFund";
+import { fundFeeFromRatePercent, fundNetArrivalAmount } from "@/lib/fund/fee-calculation";
 import { isDepositAccount } from "@/lib/account-kind-utils";
 import { formatAmountDraft } from "@/lib/format";
 import {
@@ -1774,7 +1777,8 @@ export function InvestmentFormModal({
       );
       const isRedeemEntry =
         detail.fundSubtype === "redeem" ||
-        detail.fundSubtype === "switch_out";
+        detail.fundSubtype === "switch_out" ||
+        detail.fundSubtype === "dividend_cash";
       const nextFundAccountId = isRedeemEntry ? detail.accountId : detail.toAccountId;
       const nextCashAccountId = detail.cashAccountId ?? (isRedeemEntry ? detail.toAccountId : detail.accountId);
       setCashAccountId(nextCashAccountId ?? "");
@@ -1790,7 +1794,9 @@ export function InvestmentFormModal({
       if (detail.fundSubtype) {
         const st = detail.fundSubtype === "buy_failed" && detail.source === "regular_invest_refund"
           ? "buy"
-          : detail.fundSubtype as FundSubtype;
+          : detail.fundSubtype === "buy" && detail.source === "dividend"
+            ? "dividend_reinvest"
+            : detail.fundSubtype as FundSubtype;
         if (KNOWN_SUBTYPES.has(st as FundSubtype)) setSubtype(st as FundSubtype);
       }
       const linkedRefundAmount = linkedRefund ? Math.abs(Number(linkedRefund.amount) || 0) : 0;
@@ -2009,6 +2015,28 @@ export function InvestmentFormModal({
     return map;
   }, [activeAllEntries, applyDate, currentEditEntry, fundUnitsDecimals, isFundHoldingAsOfMode, mode, selectedHoldingAccountId, subtype]);
 
+  /**
+   * 分红/分红再投：登记日之后清仓的基金仍会分红，申请日回放份额已是 0，
+   * 但分红权益还在。这里按「申请日或之前曾有过正向买入」算出代码集合，
+   * 供分红下拉放行已清仓基金；赎回仍只认当日正份额。
+   */
+  const dividendEverHeldCodes = useMemo(() => {
+    if (!isFundHoldingAsOfMode || !activeAllEntries) return null;
+    const codes = new Set<string>();
+    for (const entry of activeAllEntries) {
+      const sub = entry.fundSubtype;
+      if (sub !== "buy" && sub !== "dividend_reinvest") continue;
+      const code = entry.fundCode?.trim();
+      if (!code) continue;
+      if (selectedHoldingAccountId && entry.accountId !== selectedHoldingAccountId && entry.toAccountId !== selectedHoldingAccountId) continue;
+      const availableDate = entry.fundArrivalDate ?? entry.fundConfirmDate ?? entry.date;
+      if (!applyDate || (availableDate && availableDate > applyDate)) continue;
+      if (roundFundUnits(entry.fundUnits ?? 0, fundUnitsDecimals) <= 0) continue;
+      codes.add(code);
+    }
+    return codes;
+  }, [activeAllEntries, applyDate, fundUnitsDecimals, isFundHoldingAsOfMode, selectedHoldingAccountId]);
+
   const isFundRedeemAsOfMode =
     isRedeemLike(subtype) &&
     (productType === "fund" || productType === "money");
@@ -2073,7 +2101,7 @@ export function InvestmentFormModal({
     }
     const optionCodes = new Set(
       Array.from(redeemAvailableUnitsByFund.entries())
-        .filter(([, units]) => units > 0.0001)
+        .filter(([code, units]) => units > 0.0001 || (dividendEverHeldCodes?.has(code) ?? false))
         .map(([code]) => code),
     );
     if (mode === "edit" && fundCode.trim()) optionCodes.add(fundCode.trim());
@@ -2081,27 +2109,32 @@ export function InvestmentFormModal({
       .map((code) => {
         const availableUnits = redeemAvailableUnitsByFund.get(code) ?? 0;
         const currentUnits = holdingUnitsByFund.get(code) ?? 0;
+        const clearedDividend = availableUnits <= 0.0001 && (dividendEverHeldCodes?.has(code) ?? false);
         return {
           code,
           availableUnits,
           currentUnits,
-          visible: availableUnits > 0.0001 || code === fundCode.trim(),
+          clearedDividend,
+          visible: availableUnits > 0.0001 || clearedDividend || code === fundCode.trim(),
         };
       })
       .filter((item) => item.visible)
-      .map(({ code, availableUnits, currentUnits }) => {
+      .map(({ code, availableUnits, currentUnits, clearedDividend }) => {
         const displayAvailable = Math.max(0, availableUnits);
         const currentText = currentUnits > displayAvailable + 0.0001
           ? t("investForm.redeemOption.currentUnits", { units: formatFundUnitsValue(currentUnits, fundUnitsDecimals) })
           : "";
+        const subLabel = clearedDividend
+          ? `${code} · ${t("investForm.redeemOption.cleared")}`
+          : `${code} · ${t("investForm.redeemOption.dateRemaining", { units: formatFundUnitsValue(displayAvailable, fundUnitsDecimals) })}${isFundRedeemAsOfMode ? currentText : ""}`;
         return {
           id: code,
           label: names.get(code)?.trim() || code,
-          subLabel: `${code} · ${t("investForm.redeemOption.dateRemaining", { units: formatFundUnitsValue(displayAvailable, fundUnitsDecimals) })}${isFundRedeemAsOfMode ? currentText : ""}`,
+          subLabel,
         };
       })
       .sort((left, right) => left.label.localeCompare(right.label, language));
-  }, [activeAllEntries, activeHoldings, fundCode, fundName, fundUnitsDecimals, holdingUnitsByFund, isFundHoldingAsOfMode, isFundRedeemAsOfMode, language, mode, redeemAvailableUnitsByFund, t]);
+  }, [activeAllEntries, activeHoldings, dividendEverHeldCodes, fundCode, fundName, fundUnitsDecimals, holdingUnitsByFund, isFundHoldingAsOfMode, isFundRedeemAsOfMode, language, mode, redeemAvailableUnitsByFund, t]);
 
   function selectHoldingFund(code: string) {
     const nextCode = code.trim();
@@ -2374,7 +2407,7 @@ export function InvestmentFormModal({
       ? grossRedeemN
       : confirmedAmountN;
     const calculatedFeeN = feeBaseAmount > 0 && feeRateN > 0 && showFeeFor(subtype, productType)
-      ? feeBaseAmount * feeRateN / 100
+      ? fundFeeFromRatePercent(feeBaseAmount, feeRateN)
       : 0;
     const shouldDeriveFeeFromRate = hasFeeRateRawOption || (mode === "create" && !feeEdited);
     const effectiveFeeN = hasFeeRawOption && !hasFeeRateRawOption
@@ -2501,7 +2534,7 @@ export function InvestmentFormModal({
     const recalculateFeeFromRate = options?.recalculateFeeFromRate ?? (options?.feeRaw === undefined && shouldRecalculateFeeFromRateForTerms(redeemTerms));
     const grossAmountN = unitsN * navN;
     const feeN = recalculateFeeFromRate
-      ? grossAmountN * Math.max(0, p(options?.feeRateRaw ?? redeemTerms.feeRate)) / 100
+      ? fundFeeFromRatePercent(grossAmountN, Math.max(0, p(options?.feeRateRaw ?? redeemTerms.feeRate)))
       : Math.max(0, p(options?.feeRaw ?? redeemTerms.fee));
 
     if (recalculateFeeFromRate) {
@@ -2511,7 +2544,7 @@ export function InvestmentFormModal({
     }
 
     const nextAmountText = grossAmountN.toFixed(2);
-    const nextArrivalAmountText = Math.max(0, grossAmountN - feeN).toFixed(2);
+    const nextArrivalAmountText = fundNetArrivalAmount(grossAmountN, feeN).toFixed(2);
     amountEditedRef.current = false;
     setAmount(prev => prev === nextAmountText ? prev : nextAmountText);
     setArrivalAmount(prev => prev === nextArrivalAmountText ? prev : nextArrivalAmountText);
@@ -2642,7 +2675,7 @@ export function InvestmentFormModal({
 
     if (feeChanged && isRedeemLike(subtype)) {
       const gross = redeemGrossAmount > 0 ? redeemGrossAmount : p(amount);
-      if (gross > 0) setArrivalAmount(Math.max(0, gross - p(nextFee)).toFixed(2));
+      if (gross > 0) setArrivalAmount(fundNetArrivalAmount(gross, p(nextFee)).toFixed(2));
     }
   }
 
@@ -2973,21 +3006,44 @@ export function InvestmentFormModal({
       if (!built) return;
       if (!built.ok) { window.alert(built.error); return; }
       setSubmitting(true);
-      try {
-        const res = await extractAction(built.formData);
-        if (!res.ok) { window.alert(res.message || t("txForm.alert.saveFailed")); return; }
-        setOpen(false);
-        if (mode === "create") resetForCreate();
-        requestAnimationFrame(() => {
-          const accountIds = compactFinanceAccountIds([toAccountId]);
-          recordRecentAccounts(accountIds);
-          dispatchFinanceDataChanged({ reason: "metal-extract", accountIds });
-        });
-      } catch (err) {
-        window.alert(err instanceof Error ? err.message : t("txForm.alert.saveFailed"));
-      } finally {
-        setSubmitting(false);
-      }
+      setOpen(false);
+      setSubmitting(false);
+      runBackgroundCommit({
+        id: `metal-extract-save:${entry?.id ?? "new"}`,
+        title,
+        steps: [
+          {
+            label: t("liabilityShell.saving"),
+            run: async () => {
+              try {
+                const res = await extractAction(built.formData);
+                return res.ok ? { ok: true } : { ok: false, error: res.message || t("txForm.alert.saveFailed") };
+              } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : t("txForm.alert.saveFailed") };
+              }
+            },
+          },
+        ],
+        successLabel: t("backgroundTask.done"),
+        onSuccess: () => {
+          setSubmitting(false);
+          if (mode === "create") resetForCreate();
+          requestAnimationFrame(() => {
+            const accountIds = compactFinanceAccountIds([toAccountId]);
+            recordRecentAccounts(accountIds);
+            dispatchFinanceDataChanged({ reason: "metal-extract", accountIds });
+          });
+        },
+        onFailure: (errorCode) => {
+          setSubmitting(false);
+          setOpen(true);
+          showToast({
+            message: `${t("txForm.alert.saveFailed")}：${errorCode || t("txForm.alert.saveFailed")}`,
+            tone: "error",
+            duration: 9000,
+          });
+        },
+      });
       return;
     }
     const finalAmount = p(amount);
@@ -3323,21 +3379,68 @@ export function InvestmentFormModal({
     }
 
     setSubmitting(true);
-    try {
-      const res = mode === "edit" && editAction ? await editAction(formData) : await createAction(formData);
-      if (!res.ok) { window.alert(res.error); return; }
-      if (confirmRuleBody) {
-        fetch("/api/v1/fund/confirm-days", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(confirmRuleBody),
-        }).catch(() => {});
-      }
-      if (mode === "create" && requestIdRef.current) {
-        notifyAiSuccess(requestIdRef.current);
-        requestIdRef.current = null;
-      }
-      if (keepOpen) {
+    // 「保存并继续」要留着窗口填下一笔；其余先在本地校验通过后关窗，
+    // 写库交给后台，失败再原样打开（草稿不清）。
+    if (!keepOpen) {
+      setOpen(false);
+      setSubmitting(false);
+    }
+    runBackgroundCommit({
+      id: `investment-save:${mode === "edit" ? (entry?.id ?? "edit") : "new"}`,
+      title,
+      steps: [
+        {
+          label: t("liabilityShell.saving"),
+          run: async () => {
+            try {
+              const res = mode === "edit" && editAction ? await editAction(formData) : await createAction(formData);
+              return res.ok ? { ok: true } : { ok: false, error: res.error };
+            } catch (err) {
+              return { ok: false, error: err instanceof Error ? err.message : (mode === "edit" ? t("investForm.alert.saveFailed") : t("txForm.alert.saveFailed")) };
+            }
+          },
+        },
+      ],
+      successLabel: t("backgroundTask.done"),
+      onSuccess: () => {
+        setSubmitting(false);
+        if (confirmRuleBody) {
+          fetch("/api/v1/fund/confirm-days", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(confirmRuleBody),
+          }).catch(() => {});
+        }
+        if (mode === "create" && requestIdRef.current) {
+          notifyAiSuccess(requestIdRef.current);
+          requestIdRef.current = null;
+        }
+        if (keepOpen) {
+          advanceRepeatDraft();
+          return;
+        }
+        if (mode === "create") resetForCreate();
+        requestAnimationFrame(() => {
+          const accountIds = compactFinanceAccountIds([toAccountId, cashAccountId]);
+          recordRecentAccounts(accountIds);
+          dispatchFinanceDataChanged({
+            reason: "investment-save",
+            accountIds,
+          });
+        });
+      },
+      onFailure: (errorCode) => {
+        setSubmitting(false);
+        if (!keepOpen) setOpen(true);
+        const fallback = mode === "edit" ? t("investForm.alert.saveFailed") : t("txForm.alert.saveFailed");
+        showToast({
+          message: `${fallback}：${errorCode || fallback}`,
+          tone: "error",
+          duration: 9000,
+        });
+      },
+    });
+    function advanceRepeatDraft() {
         if (mode === "create") {
           // When saving and continuing, derive the next apply date from the previous save interval.
           const currentDate = applyDate;
@@ -3401,20 +3504,7 @@ export function InvestmentFormModal({
             accountIds,
           });
         });
-      } else {
-        setOpen(false);
-        if (mode === "create") resetForCreate();
-        requestAnimationFrame(() => {
-          const accountIds = compactFinanceAccountIds([toAccountId, cashAccountId]);
-          recordRecentAccounts(accountIds);
-          dispatchFinanceDataChanged({
-            reason: "investment-save",
-            accountIds,
-          });
-        });
-      }
-    } catch (err) { window.alert(err instanceof Error ? err.message : (mode === "edit" ? t("investForm.alert.saveFailed") : t("txForm.alert.saveFailed"))); }
-    finally { setSubmitting(false); }
+    }
   }
 
   async function onDelete() {

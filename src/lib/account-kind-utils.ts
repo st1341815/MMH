@@ -18,7 +18,7 @@ export type AccountKindLike = {
 
 type CashTargetOperation = "transfer" | "investment" | "wealth" | "deposit" | "liability";
 
-type InvestmentAccountView = "investfund" | "investmoney" | "investwealth" | "investbond" | "investstock" | "investproperty" | "detail";
+type InvestmentAccountView = "investfund" | "investmoney" | "investwealth" | "investbond" | "investstock" | "investexchange" | "investproperty" | "detail";
 
 /**
  * Fund/cash family kinds that may still change among themselves after an
@@ -40,11 +40,11 @@ function isFundCashAccountKind(kind: string | null | undefined): kind is FundCas
 }
 
 /**
- * 多币种父/子层级只允许资金账户（含信用卡）（2026-10-20 用户裁定）：
- * 现金、借记卡、电子钱包、信用卡。
+ * 多币种父/子层级只允许资金账户：现金、借记卡、电子钱包（信用卡不参与，
+ * 2026-12-18 用户裁定「信用卡不需要父账户功能」）。
  * 存款、投资/基金/股票持仓、固定资产、贷款、往来款、保险都不允许挂上级或不设上级。
  */
-const MULTI_CURRENCY_HIERARCHY_KINDS = ["cash", "bank_debit", "ewallet", "bank_credit"] as const;
+const MULTI_CURRENCY_HIERARCHY_KINDS = ["cash", "bank_debit", "ewallet"] as const;
 
 export function supportsMultiCurrencyHierarchy(kind: string | null | undefined): boolean {
   return (MULTI_CURRENCY_HIERARCHY_KINDS as readonly string[]).includes(String(kind ?? ""));
@@ -147,6 +147,9 @@ export function getInvestmentAccountView(account: Pick<AccountKindLike, "investP
   // 投顾组合与理财共用理财视图（交易链路同构：份额 × 手动净值）。
   if (account?.investProductType === "wealth" || account?.investProductType === "advisor") return "investwealth";
   if (account?.investProductType === "stock") return "investstock";
+  // 场内基金（ETF/LOF/封闭式/REITs）是「成交价 × 份额」的场内交易，与场外申赎无关，
+  // 有自己的持仓/交易视图。
+  if (account?.investProductType === "exchange_fund") return "investexchange";
   if (account?.investProductType === "property") return "investproperty";
   return "investfund";
 }
@@ -176,31 +179,40 @@ export function isSpendableAccount(account: AccountKindLike | null | undefined) 
     isConsumerLoanAccount(account);
 }
 
-const INVESTMENT_FUNDING_INSTITUTION_TYPES = new Set(["brokerage", "fund_company"]);
-
-function accountInstitutionType(account: AccountKindLike | null | undefined) {
-  return account?.institutionType ?? account?.Institution?.type ?? null;
-}
-
 /**
- * 基金资金 / 股票资金：挂在证券或基金公司名下的现金、借记卡、电子钱包。
- * 这类账户只走银证转账/申赎资金，不参与普通收支记账。
+ * 账户能不能记账只看**账户类型**，不看所属机构（2026-12-13 用户裁定）。
+ *
+ * 券商/基金公司名下的现金、借记卡、电子钱包就是结算资金账户（券商的资金账户），
+ * 它照样会结息、收分红、被扣费用，和银行借记卡在记账资格上没有差别；
+ * 反过来，挂在银行名下的基金/股票持仓仍然是持仓账户，不能拿来做普通收支。
+ *
+ * 普通收入/支出（含明细改账户）允许落到的账户：现金、借记卡、电子钱包、信用卡。
+ * 贷款、定期存款、基金/股票/理财持仓、保险账户仍不算。
  */
-function isInvestmentFundingAccount(account: AccountKindLike | null | undefined) {
-  if (!account) return false;
-  const kind = account.kind;
-  if (kind !== "cash" && kind !== "bank_debit" && kind !== "ewallet") return false;
-  return INVESTMENT_FUNDING_INSTITUTION_TYPES.has(String(accountInstitutionType(account) ?? "").trim());
-}
-
-/** 普通收入/支出（含明细改账户）允许落到的账户。贷款、定期存款、基金/股票资金、基金持仓账户都不算。 */
 export function isIncomeExpensePostingAccount(account: AccountKindLike | null | undefined) {
   if (!account) return false;
   // 多币种父账户（聚合账户）自身没有明细、不能记账：明细只能落到它的子账户上。
   if (account.isAggregate === true) return false;
   if (account.kind === "loan") return false;
-  if (isDepositAccount(account) || isPureInvestmentAccount(account) || isInvestmentFundingAccount(account)) return false;
+  // 保险账户只走保险专用记账窗口，不能作为普通收支账户。
+  if (account.kind === "insurance") return false;
+  if (isDepositAccount(account) || isPureInvestmentAccount(account)) return false;
   return true;
+}
+
+/**
+ * 普通收支（收入/支出）能否落到该账户——创建、编辑、批量改挂共用这一条判定：
+ * 普通账户（现金/借记卡/电子钱包/信用卡/往来款）放行；存款账户仅分类白名单内放行
+ * （收入=存款利息/利息；支出=存款手续费/利息支出/手续费）；贷款、纯投资、保险、
+ * 聚合父账户一律拒绝。
+ */
+export function isIncomeExpensePostingAllowed(
+  account: AccountKindLike | null | undefined,
+  categoryName: string | null | undefined,
+  type: "income" | "expense",
+) {
+  if (isIncomeExpensePostingAccount(account)) return true;
+  return isDepositAccount(account) && isDepositPostingCategoryAllowed(categoryName, type);
 }
 
 /**
@@ -229,17 +241,32 @@ export function isDepositPostingCategoryAllowed(categoryName: string | null | un
 }
 
 /**
- * 资金类账户（含信用卡）：现金、借记卡、电子钱包，以及信用卡。
- * 不含贷款、往来款、存款、保险、基金/股票资金和持仓。
+ * 「全部收支」的现金账户（含信用卡）：现金、借记卡、电子钱包，以及信用卡。
+ * 同样只看**账户类型**，不看机构——证券/基金公司的资金账户与银行借记卡一视同仁。
+ * 不含贷款、往来款、存款、保险和持仓（kind=investment）。
  */
 export function isCashLedgerAccount(account: AccountKindLike | null | undefined) {
   if (!account) return false;
   if (account.kind === "bank_credit") return true;
-  if (account.kind !== "cash" && account.kind !== "bank_debit" && account.kind !== "ewallet") return false;
-  return !isInvestmentFundingAccount(account);
+  return account.kind === "cash" || account.kind === "bank_debit" || account.kind === "ewallet";
 }
 
-/** 代付资金侧：普通资金账户。贷款、往来款、存款、基金/股票资金、持仓都不算。 */
+/**
+ * 保险记账的资金账户候选（2026-12-18 用户裁定「保费缴费的口径放开，资金账户和信用卡
+ * 都可以甚至往来款也可以」）：现金、借记卡、电子钱包、信用卡、往来款。
+ * 贷款、存款、保险和持仓账户不算；多币种父账户（聚合账户）不能记账。
+ */
+export function isInsuranceCashAccount(account: AccountKindLike | null | undefined) {
+  if (!account) return false;
+  if (account.isAggregate === true) return false;
+  return account.kind === "cash" ||
+    account.kind === "bank_debit" ||
+    account.kind === "ewallet" ||
+    account.kind === "bank_credit" ||
+    account.kind === "settlement";
+}
+
+/** 代付资金侧：普通资金账户（同样按类型）。贷款、往来款、存款、持仓都不算。 */
 export function isAdvanceFundingAccount(account: AccountKindLike | null | undefined) {
   if (!isIncomeExpensePostingAccount(account)) return false;
   return !isLoanOrSettlementAccountKind(account?.kind);
@@ -248,7 +275,7 @@ export function isAdvanceFundingAccount(account: AccountKindLike | null | undefi
 /**
  * 转账账户候选（下拉 / 转账表单，2026-10-13 用户口径「允许资金账户向贷款账户输出资金」）：
  * **只排除纯投资账户**（基金/股票/理财/债券/固定资产）—— 它们有自己的视图与录入窗口，
- * 而且服务端对含纯投资账户的普通转账仍然拒绝。
+ * 而且服务端对含纯投资账户的普通转账仍然拒绝；保险账户只走保险专用窗口，同样排除。
  *
  * **贷款账户放行**：用户要在转账里「转入贷款账户 = 还款」。两侧都是贷款（或贷款↔往来款）时
  * 服务端仍拒（`transaction-actions.ts` / `transactions/detail` 的 `settlementTransferNotAllowed`），
@@ -258,6 +285,8 @@ export function isTransferDropdownAccount(account: AccountKindLike | null | unde
   if (!account) return false;
   // 转账的转出/转入都必须是可记账账户，父账户只能通过它的币种子账户参与。
   if (account.isAggregate === true) return false;
+  // 保险账户只走保险专用记账窗口，不参与普通转账。
+  if (account.kind === "insurance") return false;
   return !isPureInvestmentAccount(account);
 }
 
@@ -276,5 +305,7 @@ export function getCashTargetOperation(account: AccountKindLike | null | undefin
 }
 
 export function isSpecialCashTargetAccount(account: AccountKindLike | null | undefined) {
+  // 保险账户只走保险专用记账窗口，普通转账不接受它作为任何一侧。
+  if (account?.kind === "insurance") return true;
   return getCashTargetOperation(account) !== "transfer";
 }

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { AccountKind, TransactionType } from "@prisma/client";
+import { TransactionType } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 import { evaluateAmountFieldExpression, type AmountFieldReferenceValues } from "@/lib/amount-field-expression";
 import { evaluateArithmeticExpression } from "@/lib/arithmetic-expression";
@@ -9,6 +9,7 @@ import { recalcFundPositions } from "@/lib/fund/recalcPosition";
 import { recalcPreciousMetalPositions } from "@/lib/metal/recalcPosition";
 import { recalcAndSaveAccountBalance } from "@/lib/server/account-balance";
 import { getFundFeeRateByDate, setFundFeeRateByDate } from "@/lib/fund/feeRate";
+import { fundFeeFromRatePercent, fundNetArrivalAmount } from "@/lib/fund/fee-calculation";
 import { findFundTransactionForEntryId, syncFundTransactionsFromTxRecords } from "@/lib/fund/transactions";
 import { allocateBuyFailedRefunds, calculateConfirmedBuyUnits } from "@/lib/fund/refund-link";
 import { getAccountFundUnitsDecimals, roundFundUnits } from "@/lib/fund/unit-precision";
@@ -19,11 +20,24 @@ import { invalidateCreditCardCycleCacheForAccountIds } from "@/lib/server/credit
 import { syncIndependentBusinessTransactionFromTxRecord } from "@/lib/server/business-transactions";
 import { upsertStatementCategoryRuleFromSavedRecord } from "@/lib/statement/category-rules";
 import { attachEntryTags, replaceEntryTags, resolveWritableTagIds } from "@/lib/server/entry-tags";
-import { creditBillEffectiveDate } from "@/lib/credit/billing";
 import { BALANCE_INITIALIZATION_SOURCE, BALANCE_RECONCILE_SOURCE } from "@/lib/balance-reconcile";
 import { isLiabilityAccountKind, liabilityFlowSides, type LiabilityFlowSide } from "@/lib/liability";
-import { addTradingDaysUtc, toStatementMonth } from "@/lib/date-utils";
-import { isDepositAccount, isDepositPostingCategoryAllowed, isIncomeExpensePostingAccount } from "@/lib/account-kind-utils";
+import { addTradingDaysUtc, preserveTimeOfDayUtc } from "@/lib/date-utils";
+import { isIncomeExpensePostingAllowed } from "@/lib/account-kind-utils";
+import { planBatchToAccountUpdate } from "@/lib/batch-to-account-plan";
+import { normalizeBatchViewSide, planBatchDisplayAmount } from "@/lib/batch-amount-plan";
+import {
+  batchChangedFieldsAffectCreditBill,
+  batchChangedFieldsToEditFields,
+  editFieldsAffectBalance,
+} from "@/lib/entry-edit-refresh";
+import {
+  plainEntryClearedFields,
+  plainEntryStatementMonth,
+  transferEntryStatementMonth,
+  transferSourceFor,
+  validateTransferAccounts,
+} from "@/lib/server/entry-mutation-rules";
 
 /**
  * Batch-updates transaction records.
@@ -39,7 +53,9 @@ import { isDepositAccount, isDepositPostingCategoryAllowed, isIncomeExpensePosti
  *     outflow?: string | number;// outflow amount, becomes a negative outflow from the current account view
  *     account?: string;        // source account Account.id
  *     viewAccount?: string;    // account on the current detail-view side; for credit bills this may be accountId or toAccountId
- *     toAccount?: string;      // destination account Account.id
+ *     toAccount?: string;      // 去向/对向账户 Account.id；按该行界面显示的本方账户侧换另一侧
+ *     viewAccountSide?: string; // 该行界面「账户」列显示的是哪一侧："account" | "toAccount"
+ *     viewAmount?: string | number; // 该行界面金额列显示的带符号金额（展示账户视角）；批量改金额按它定方向
  *     outflowAccount?: string; // 往来明细「流出账户」：按行方向落到 accountId 或 toAccountId
  *     inflowAccount?: string;  // 往来明细「流入账户」：按行方向落到 accountId 或 toAccountId
  *     liabilityAccount?: string;    // 往来明细「往来款账户」：往来款那一侧（按行方向定位，不看字段位置）
@@ -74,6 +90,8 @@ type BatchUpdateItem = {
   account?: string;
   viewAccount?: string;
   toAccount?: string;
+  viewAccountSide?: string;
+  viewAmount?: string | number;
   outflowAccount?: string;
   inflowAccount?: string;
   liabilityAccount?: string;
@@ -148,13 +166,17 @@ export async function POST(req: NextRequest) {
         source: true,
         accountId: true,
         accountName: true,
-        account: { select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
+        account: { select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
         toAccountId: true,
         toAccountName: true,
-        toAccount: { select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
+        toAccount: { select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
         categoryId: true,
         categoryName: true,
         note: true,
+        principalAmount: true,
+        interestAmount: true,
+        feeAmount: true,
+        realizedProfit: true,
         EntryTag: { select: { tagId: true, Tag: { select: { name: true } } } },
         counterpartyInstitutionName: true,
         paymentChannelName: true,
@@ -204,8 +226,8 @@ export async function POST(req: NextRequest) {
       ? await prisma.fundTransaction.findMany({
           where: { id: { in: directFundUpdateIds }, deletedAt: null, householdId: ctx.householdId },
           include: {
-            Account: { select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
-            CashAccount: { select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
+            Account: { select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
+            CashAccount: { select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } },
           },
         })
       : [];
@@ -264,7 +286,7 @@ export async function POST(req: NextRequest) {
       item.inflowAccount,
     ].map((id) => String(id ?? "").trim()).filter(Boolean))));
     const accounts = accountIds.length > 0
-      ? await prisma.account.findMany({ where: { id: { in: accountIds }, ...hidFilter }, select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } })
+      ? await prisma.account.findMany({ where: { id: { in: accountIds }, ...hidFilter }, select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } })
       : [];
     const accountById = new Map(accounts.map((account) => [account.id, account]));
     const existingAccountById = new Map(
@@ -302,6 +324,18 @@ export async function POST(req: NextRequest) {
       if (liabilityEnds.length === 1) return liabilityEnds[0].side;
       // ③ 判不出来就跳过，绝不按字段位置猜。
       return null;
+    };
+    /**
+     * 客户端明确告知的「界面账户列显示哪一侧」（取自 ADT 的 accountColumnTarget）。
+     * 账户列显示的可能是 accountId 也可能是 toAccountId，批量改账户 / 对手账户 / 金额
+     * 都必须按这一侧定位，不能默认 accountId 或只靠 contextAccountIdSet 猜。
+     */
+    const resolveExplicitViewSide = (
+      entry: { accountId?: string | null; toAccountId?: string | null },
+      explicitSide: string | undefined,
+    ): "account" | "toAccount" | null => {
+      if (explicitSide !== "account" && explicitSide !== "toAccount") return null;
+      return normalizeBatchViewSide(explicitSide, entry.accountId, entry.toAccountId);
     };
     /**
      * 往来款的四种方向，以及「金额填负数」时翻到哪一种（2026-11-17 用户裁定）。
@@ -397,22 +431,24 @@ export async function POST(req: NextRequest) {
       const appendTagId = item.appendTagId === undefined ? "" : String(item.appendTagId).trim();
       const tagUpdateRequested = item.tagId !== undefined || (item.appendTagId !== undefined && appendTagId !== "");
       let nextTagIds: string[] | null = null;
-      let skipAutoRepaymentCategory = false;
+      let convertedFromIncomeExpense = false;
       if (existing.accountId) balanceAccountIds.add(existing.accountId);
       if (existing.toAccountId) balanceAccountIds.add(existing.toAccountId);
 
       if (item.date !== undefined) {
         const dateValue = String(item.date).trim();
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dateValue)) return NextResponse.json({ ok: false, code: "INVALID_DATE", error: "日期格式必须是 YYYY-MM-DD" }, { status: 400 });
-        data.date = new Date(`${dateValue}T00:00:00.000Z`);
+        data.date = preserveTimeOfDayUtc(new Date(`${dateValue}T00:00:00.000Z`), existing.date);
         changed.push({ id, date: ymd(existing.date), oldValue: ymd(existing.date), newValue: dateValue, field: "date" });
       }
 
       if (item.postedAt !== undefined) {
         const postedAtValue = String(item.postedAt).trim();
         if (postedAtValue && !/^\d{4}-\d{2}-\d{2}$/.test(postedAtValue)) return NextResponse.json({ ok: false, code: "INVALID_DATE", error: "入账日期格式必须是 YYYY-MM-DD" }, { status: 400 });
-        data.postedAt = postedAtValue ? new Date(`${postedAtValue}T00:00:00.000Z`) : null;
-        changed.push({ id, date: ymd(existing.date), oldValue: existing.postedAt ? ymd(existing.postedAt) : "", newValue: postedAtValue, field: "postedAt" });
+        // 清空入账日期 = 没填入账日期：落库替换成交易日期（若本批同时改了 date，用新日期）。
+        const fallbackPostedAt = data.date instanceof Date ? data.date : existing.date;
+        data.postedAt = postedAtValue ? new Date(`${postedAtValue}T00:00:00.000Z`) : fallbackPostedAt;
+        changed.push({ id, date: ymd(existing.date), oldValue: existing.postedAt ? ymd(existing.postedAt) : "", newValue: postedAtValue || ymd(fallbackPostedAt), field: "postedAt" });
       }
 
       if (item.type !== undefined) {
@@ -426,13 +462,26 @@ export async function POST(req: NextRequest) {
         const accountId = String(item.account).trim();
         const account = accountById.get(accountId);
         if (!account) return NextResponse.json({ ok: false, code: "ACCOUNT_NOT_FOUND", error: `来源账户不存在：${accountId}` }, { status: 400 });
-        data.accountId = account.id;
-        data.accountName = account.name;
-        balanceAccountIds.add(account.id);
-        changed.push({ id, date: ymd(existing.date), oldValue: existing.accountName ?? "-", newValue: account.name, field: "account" });
+        // 带界面展示侧时，改的是表格「账户」列那一侧（可能落在 toAccountId）。
+        const explicitSide = resolveExplicitViewSide(existing, item.viewAccountSide);
+        if (explicitSide === "toAccount") {
+          const otherAccountId = typeof data.accountId === "string" ? data.accountId : existing.accountId;
+          if (String(data.type ?? existing.type) === TransactionType.transfer && otherAccountId && account.id === otherAccountId) {
+            return NextResponse.json({ ok: false, code: "SAME_ACCOUNT_NOT_ALLOWED", error: "Account and counter account cannot be the same" }, { status: 400 });
+          }
+          data.toAccountId = account.id;
+          data.toAccountName = account.name;
+          balanceAccountIds.add(account.id);
+          changed.push({ id, date: ymd(existing.date), oldValue: existing.toAccountName ?? "-", newValue: account.name, field: "account" });
+        } else {
+          data.accountId = account.id;
+          data.accountName = account.name;
+          balanceAccountIds.add(account.id);
+          changed.push({ id, date: ymd(existing.date), oldValue: existing.accountName ?? "-", newValue: account.name, field: "account" });
+        }
       } else if (item.accountName) {
         const accountName = String(item.accountName).trim();
-        const account = await prisma.account.findFirst({ where: { name: accountName, ...hidFilter }, select: { id: true, name: true, kind: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } });
+        const account = await prisma.account.findFirst({ where: { name: accountName, ...hidFilter }, select: { id: true, name: true, kind: true, currency: true, liabilityDirection: true, investProductType: true, billingDay: true, billingDayTxPeriod: true, tradingCalendar: true, Institution: { select: { type: true } } } });
         if (account) {
           data.accountId = account.id;
           accountById.set(account.id, account);
@@ -447,9 +496,14 @@ export async function POST(req: NextRequest) {
         const account = accountById.get(viewAccountId);
         if (!account) return NextResponse.json({ ok: false, code: "ACCOUNT_NOT_FOUND", error: `Account not found: ${viewAccountId}` }, { status: 400 });
 
+        // 界面「账户」列显示哪一侧，就写哪一侧（客户端带 viewAccountSide）；
+        // 没有显式侧时才退回上下文 / 账单视图的旧启发式。
+        const explicitSide = resolveExplicitViewSide(existing, item.viewAccountSide);
         const sourceInScope = !!existing.accountId && contextAccountIdSet.has(existing.accountId);
         const targetInScope = !!existing.toAccountId && contextAccountIdSet.has(existing.toAccountId);
-        const updateTargetSide = targetInScope && (!sourceInScope || existing.toAccountId === contextAccountId);
+        const updateTargetSide = explicitSide
+          ? explicitSide === "toAccount"
+          : targetInScope && (!sourceInScope || existing.toAccountId === contextAccountId);
         const finalTypeForViewAccount = String(data.type ?? existing.type);
 
         if (updateTargetSide) {
@@ -476,50 +530,54 @@ export async function POST(req: NextRequest) {
         const toAccountId = String(item.toAccount).trim();
         const account = accountById.get(toAccountId);
         if (!account) return NextResponse.json({ ok: false, code: "ACCOUNT_NOT_FOUND", error: `去向账户不存在：${toAccountId}` }, { status: 400 });
-        const finalTypeForAccountSide = String(data.type ?? existing.type);
-        const amountN = Number(existing.amount);
-        const amountAbs = Number.isFinite(amountN) ? Math.abs(amountN) : null;
-        const contextIsSource = !!existing.accountId && contextAccountIdSet.has(existing.accountId);
-        const contextIsTarget = !!existing.toAccountId && contextAccountIdSet.has(existing.toAccountId);
-        const currentAccountId = contextIsTarget
-          ? existing.toAccountId
-          : contextIsSource
-            ? existing.accountId
-            : existing.accountId;
-        const currentAccountName = contextIsTarget
-          ? existing.toAccountName
-          : contextIsSource
-            ? existing.accountName
-            : existing.accountName;
-        const originalCurrentSideWasInflow =
-          existing.type === TransactionType.income ||
-          (Number.isFinite(amountN) && amountN > 0);
-        const keepCurrentAccountAsTransferTarget =
-          finalTypeForAccountSide === TransactionType.transfer &&
-          item.account === undefined &&
-          (contextIsTarget || originalCurrentSideWasInflow);
-
-        if (finalTypeForAccountSide === TransactionType.transfer && item.account === undefined && keepCurrentAccountAsTransferTarget) {
-          if (!currentAccountId) return NextResponse.json({ ok: false, code: "TRANSFER_NEEDS_CURRENT_ACCOUNT", error: "转账需要保留当前账户" }, { status: 400 });
-          if (account.id === currentAccountId) return NextResponse.json({ ok: false, code: "SAME_ACCOUNT_NOT_ALLOWED", error: "对向账户不能和当前账户相同" }, { status: 400 });
-          data.accountId = account.id;
-          data.accountName = account.name;
-          data.toAccountId = currentAccountId;
-          data.toAccountName = currentAccountName ?? null;
-          if (amountAbs != null) data.amount = -amountAbs;
-          balanceAccountIds.add(currentAccountId);
-          skipAutoRepaymentCategory = originalCurrentSideWasInflow;
-          changed.push({ id, date: ymd(existing.date), oldValue: existing.accountName ?? "-", newValue: account.name, field: "toAccount" });
-        } else {
-          if (finalTypeForAccountSide === TransactionType.transfer && currentAccountId && account.id === currentAccountId) {
-            return NextResponse.json({ ok: false, code: "SAME_ACCOUNT_NOT_ALLOWED", error: "对向账户不能和当前账户相同" }, { status: 400 });
-          }
+        const effectiveAccountId = typeof data.accountId === "string" ? data.accountId : existing.accountId;
+        const effectiveToAccountId = typeof data.toAccountId === "string" ? data.toAccountId : existing.toAccountId;
+        const plan = planBatchToAccountUpdate({
+          existing: {
+            accountId: effectiveAccountId,
+            toAccountId: effectiveToAccountId,
+            type: String(data.type ?? existing.type),
+            amount: Number(existing.amount),
+          },
+          counterpartyId: account.id,
+          requestedType: item.type !== undefined ? String(item.type) : null,
+          explicitViewSide: item.viewAccountSide,
+          contextAccountIds: contextAccountIdSet,
+          hasAccountUpdate: item.account !== undefined,
+        });
+        if (!plan.ok) {
+          return NextResponse.json({ ok: false, code: plan.code, error: plan.error }, { status: 400 });
+        }
+        const ownName = plan.ownAccountId
+          ? resolveAccountMeta(plan.ownAccountId)?.name
+            ?? (plan.ownSide === "toAccount" ? existing.toAccountName : existing.accountName)
+          : null;
+        if (plan.ownAccountId && plan.ownFinalSide === "account") {
+          data.accountId = plan.ownAccountId;
+          data.accountName = ownName;
           data.toAccountId = account.id;
           data.toAccountName = account.name;
-          if (finalTypeForAccountSide === TransactionType.transfer && amountAbs != null) data.amount = -amountAbs;
-          changed.push({ id, date: ymd(existing.date), oldValue: existing.toAccountName ?? "-", newValue: account.name, field: "toAccount" });
+        } else if (plan.ownAccountId) {
+          data.toAccountId = plan.ownAccountId;
+          data.toAccountName = ownName;
+          data.accountId = account.id;
+          data.accountName = account.name;
+        } else if (plan.counterpartySide === "account") {
+          data.accountId = account.id;
+          data.accountName = account.name;
+        } else {
+          data.toAccountId = account.id;
+          data.toAccountName = account.name;
         }
+        if (plan.nextType !== String(data.type ?? existing.type)) data.type = plan.nextType;
+        if (plan.amount != null) data.amount = plan.amount;
+        convertedFromIncomeExpense = plan.convertedFromIncomeExpense;
+        if (plan.ownAccountId) balanceAccountIds.add(plan.ownAccountId);
         balanceAccountIds.add(account.id);
+        const previousName = plan.previousCounterpartySide === "toAccount"
+          ? existing.toAccountName
+          : existing.accountName;
+        changed.push({ id, date: ymd(existing.date), oldValue: previousName ?? "-", newValue: account.name, field: "toAccount" });
       }
 
       // 往来明细的账户字段（2026-11-17 用户口径，与表头「往来款账户 / 对手账户」同名）：
@@ -706,7 +764,25 @@ export async function POST(req: NextRequest) {
         const oldN = Number(existing.amount);
         const contextIsSource = !!existing.accountId && contextAccountIdSet.has(existing.accountId);
         const contextIsTarget = !!existing.toAccountId && contextAccountIdSet.has(existing.toAccountId);
-        const effectiveOldN = contextIsTarget ? Math.abs(oldN) : oldN;
+        // 界面展示口径（2026-12-19 用户裁定）：表格的账户列可能是 accountId 也可能是 toAccountId，
+        // 金额列是展示账户视角的带符号金额（不一定等于存储符号）。客户端带 viewAccountSide /
+        // viewAmount 时一律按展示口径定方向；没有展示信息的历史调用方退回旧启发式。
+        const explicitViewSide = resolveExplicitViewSide(existing, item.viewAccountSide);
+        const rawViewAmount = item.viewAmount;
+        const parsedViewAmount = typeof rawViewAmount === "number"
+          ? rawViewAmount
+          : typeof rawViewAmount === "string" && rawViewAmount.trim() !== ""
+            ? Number(rawViewAmount)
+            : NaN;
+        const hasViewAmount = Number.isFinite(parsedViewAmount);
+        const displayAware = explicitViewSide !== null || hasViewAmount;
+        const displaySide = explicitViewSide
+          ?? (contextIsTarget && !contextIsSource ? "toAccount" : (!existing.accountId && existing.toAccountId ? "toAccount" : "account"));
+        const effectiveOldN = hasViewAmount
+          ? parsedViewAmount
+          : explicitViewSide
+            ? (displaySide === "toAccount" ? Math.abs(oldN) : oldN)
+            : (contextIsTarget ? Math.abs(oldN) : oldN);
         const baseAmount = amountField === "inflow"
           ? Math.max(effectiveOldN, 0)
           : amountField === "outflow"
@@ -714,7 +790,18 @@ export async function POST(req: NextRequest) {
             : Math.abs(oldN);
         const inflowAmount = Math.max(effectiveOldN, 0);
         const outflowAmount = Math.max(-effectiveOldN, 0);
-        const referenceValues = { inflow: inflowAmount, outflow: outflowAmount };
+        // 引用名来自明细行的数字事实（2026-12-14 内置公式口径）：除 {流入}/{流出} 外，
+        // {金额}、{手续费}、{份额}、{净值}、{到账金额} 也按该行现值参与计算；
+        // 该行没有这个字段（null）时引用它会整批报错，用户能立刻发现。
+        const referenceValues = {
+          inflow: inflowAmount,
+          outflow: outflowAmount,
+          金额: Math.abs(effectiveOldN),
+          手续费: existing.fundFee == null ? null : Math.abs(Number(existing.fundFee)),
+          份额: existing.fundUnits == null ? null : Math.abs(Number(existing.fundUnits)),
+          净值: existing.fundNav == null ? null : Math.abs(Number(existing.fundNav)),
+          到账金额: existing.fundArrivalAmount == null ? null : Math.abs(Number(existing.fundArrivalAmount)),
+        };
         // 「-50」是带符号的目标金额（负号＝这一笔反向），不能当成「原值 - 50」的算式——
         // 否则原值 50 时 `-50` 会算成 0，原值 100 时又变成 50，方向看起来时灵时不灵。
         // 纯数字（含前导负号）一律按目标金额读，符号就是最终符号；余下以运算符开头的写法
@@ -727,6 +814,34 @@ export async function POST(req: NextRequest) {
           : parseAmountUpdate(v, baseAmount, referenceValues);
         if (absNew == null) return NextResponse.json({ ok: false, code: "INVALID_AMOUNT", error: "Invalid amount expression" }, { status: 400 });
         const finalTypeForAmount = String(data.type ?? existing.type);
+        const displayPlan = displayAware
+          ? planBatchDisplayAmount({
+              existing: {
+                accountId: existing.accountId,
+                toAccountId: existing.toAccountId,
+                type: existing.type,
+                amount: oldN,
+              },
+              finalType: finalTypeForAmount,
+              viewSide: displaySide,
+              displayAmount: hasViewAmount ? parsedViewAmount : null,
+              signedLiteral,
+              absNew,
+            })
+          : null;
+        // 展示方向与存储侧相反时交换两端账户（账户名一起换），保持展示账户仍是原来的那个账户。
+        const swapEntrySides = () => {
+          const effAccountId = typeof data.accountId === "string" ? data.accountId : existing.accountId;
+          const effAccountName = typeof data.accountName === "string" ? data.accountName : existing.accountName ?? null;
+          const effToAccountId = typeof data.toAccountId === "string" ? data.toAccountId : existing.toAccountId;
+          const effToAccountName = typeof data.toAccountName === "string" ? data.toAccountName : existing.toAccountName ?? null;
+          data.accountId = effToAccountId;
+          data.accountName = effToAccountName;
+          data.toAccountId = effAccountId;
+          data.toAccountName = effAccountName;
+          if (effAccountId) balanceAccountIds.add(effAccountId);
+          if (effToAccountId) balanceAccountIds.add(effToAccountId);
+        };
         if (amountField === "amount") {
           // 往来款行（在往来账户上的 transfer）：金额的符号就是资金方向。
           // 填负数＝把这一行整体翻成反方向（两端互换 + source 换配对模式），
@@ -736,10 +851,13 @@ export async function POST(req: NextRequest) {
             && settlementMode != null
             && (existing.account?.kind === "settlement" || existing.toAccount?.kind === "settlement");
           const signedInput = signedLiteral ?? evaluateAmountFieldExpression(v, baseAmount, referenceValues);
+          const shouldFlipSettlement = displayPlan
+            ? displayPlan.desiredDisplaySign !== displayPlan.currentDisplaySign
+            : (signedInput ?? 0) < 0;
           // 同一次批量里可能也改了账户，此时以已写入的值作为两端起点，避免把用户刚选的账户覆盖回去。
           const sourceAccountId = typeof data.accountId === "string" ? data.accountId : existing.accountId;
           const targetAccountId = typeof data.toAccountId === "string" ? data.toAccountId : existing.toAccountId;
-          if (isSettlementRow && settlementMode && (signedInput ?? 0) < 0 && sourceAccountId && targetAccountId) {
+          if (isSettlementRow && settlementMode && shouldFlipSettlement && sourceAccountId && targetAccountId) {
             const nextMode = settlementModeFlip[settlementMode];
             const nextAccountName = typeof data.accountName === "string" ? data.accountName : existing.accountName ?? null;
             const nextToAccountName = typeof data.toAccountName === "string" ? data.toAccountName : existing.toAccountName ?? null;
@@ -754,6 +872,11 @@ export async function POST(req: NextRequest) {
           } else if (isSettlementRow && settlementMode) {
             // 方向不变，符号必须跟随该行的方向（收回/借入是正数），否则余额会跟着符号翻。
             data.amount = positiveSettlementModes.has(settlementMode) ? absNew : -absNew;
+          } else if (displayPlan) {
+            // 按表格展示口径落库：正数保持展示方向只改大小，负数反向；展示侧在 toAccountId
+            // 或需要反向时由 plan 决定是否交换两端账户。
+            if (displayPlan.swapSides) swapEntrySides();
+            data.amount = displayPlan.amount;
           } else if (finalTypeForAmount === TransactionType.transfer) {
             // 转账没有收支大类可翻：金额恒为转出额，两端账户不动。
             data.amount = -absNew;
@@ -841,24 +964,92 @@ export async function POST(req: NextRequest) {
         || item.inflowAccount !== undefined
         || Boolean(item.accountName);
       const typeChangedToIncomeExpense = item.type !== undefined && (finalType === TransactionType.expense || finalType === TransactionType.income);
+      const incomeExpenseCategoryName = typeof data.categoryName === "string" ? data.categoryName : existing.categoryName;
       if (
         (finalType === TransactionType.expense || finalType === TransactionType.income)
         && (postingAccountChanged || typeChangedToIncomeExpense)
         && finalAccount
-        && !isIncomeExpensePostingAccount(finalAccount)
+        && !isIncomeExpensePostingAllowed(
+          finalAccount,
+          incomeExpenseCategoryName,
+          finalType === TransactionType.income ? "income" : "expense",
+        )
       ) {
-        // 存款账户参与收支（2026-09-18）：分类白名单内放行（含批量改挂）。
-        const depositOk = isDepositAccount(finalAccount)
-          && !isDepositPostingCategoryAllowed(
-            typeof data.categoryName === "string" ? data.categoryName : existing.categoryName,
-            finalType === TransactionType.income ? "income" : "expense",
-          );
-        if (!depositOk) {
-          return NextResponse.json({
-            ok: false,
-            code: "ACCOUNT_TYPE_NOT_ALLOWED",
-            error: "贷款、定期存款、基金资金、股票资金和基金/理财账户不参与收支记账",
-          }, { status: 400 });
+        return NextResponse.json({
+          ok: false,
+          code: "ACCOUNT_TYPE_NOT_ALLOWED",
+          error: "贷款、定期存款、基金/股票持仓和理财账户不能用于普通收支记账",
+        }, { status: 400 });
+      }
+      // 创建 / 编辑 / 批量三入口共用同一套账单月与转账校验（entry-mutation-rules）。
+      const finalDate = data.date instanceof Date ? data.date : existing.date;
+      const finalPostedAt = Object.prototype.hasOwnProperty.call(data, "postedAt")
+        ? (data.postedAt as Date | null)
+        : existing.postedAt;
+      const typeChanged = item.type !== undefined && finalType !== existing.type;
+      const accountsChanged = finalAccountId !== existing.accountId || finalToAccountId !== existing.toAccountId;
+      if (finalType === TransactionType.expense || finalType === TransactionType.income) {
+        data.statementMonth = plainEntryStatementMonth(finalAccount, finalType, finalDate, finalPostedAt);
+        if (typeChanged) {
+          Object.assign(data, plainEntryClearedFields());
+          data.toAccountId = null;
+          data.toAccountName = null;
+          if (finalType === TransactionType.expense) data.depositSourceEntryId = null;
+          if (item.categoryId === undefined) {
+            data.categoryId = null;
+            data.categoryName = null;
+          }
+        }
+      }
+      if (finalType === TransactionType.transfer && finalAccount && finalToAccount) {
+        data.statementMonth = transferEntryStatementMonth(finalDate, finalAccount, finalToAccount);
+        // 只改备注 / 分类 / 标签 / 金额 / 日期时两端账户没变、类型没变，校验结果不可能变；
+        // 以前对每一行都重跑校验，历史遗留的跨币种转账或特殊账户组合会因此连改备注都被 400 拒绝。
+        if (typeChanged || accountsChanged) {
+          const transferValidation = validateTransferAccounts({
+            fromAcc: finalAccount,
+            toAcc: finalToAccount,
+            existing: {
+              accountId: existing.accountId,
+              toAccountId: existing.toAccountId,
+              source: existing.source,
+              note: existing.note,
+              principalAmount: existing.principalAmount,
+              interestAmount: existing.interestAmount,
+              feeAmount: existing.feeAmount,
+              realizedProfit: existing.realizedProfit,
+            },
+            transferAccountsUnchanged: !accountsChanged,
+          });
+          if (!transferValidation.ok) {
+            return NextResponse.json({
+              ok: false,
+              code: "TRANSFER_ACCOUNTS_NOT_ALLOWED",
+              error: transferValidation.error,
+            }, { status: 400 });
+          }
+          if (typeChanged) {
+            Object.assign(data, plainEntryClearedFields());
+            data.depositSourceEntryId = null;
+            if (item.categoryId === undefined) {
+              data.categoryId = null;
+              data.categoryName = null;
+            }
+            data.source = transferSourceFor({
+              liabilityMode: transferValidation.liabilityMode,
+              canPreserveUnchangedSource: transferValidation.canPreserveUnchangedSource,
+              existingSource: existing.source,
+            });
+            if (transferValidation.liabilityMode) {
+              const principalAbs = Math.abs(Number(typeof data.amount === "number" ? data.amount : existing.amount));
+              data.principalAmount = principalAbs;
+              data.interestAmount = 0;
+              data.feeAmount = 0;
+              data.amount = transferValidation.liabilityMode === "collect_in" || transferValidation.liabilityMode === "borrow_in"
+                ? principalAbs
+                : -principalAbs;
+            }
+          }
         }
       }
       const needsFundSync = item.fundConfirmDate !== undefined
@@ -1050,7 +1241,7 @@ export async function POST(req: NextRequest) {
           const finalFee = requestedFee !== undefined
             ? requestedFee
             : requestedFeeRate != null && feeBaseAmount > 0
-              ? Number((feeBaseAmount * requestedFeeRate / 100).toFixed(2))
+              ? fundFeeFromRatePercent(feeBaseAmount, requestedFeeRate)
               : undefined;
           const fundTransactionData: Record<string, unknown> = {};
           if (item.cashAccountId !== undefined || item.fundAccountId !== undefined) {
@@ -1079,8 +1270,7 @@ export async function POST(req: NextRequest) {
             }
           }
           if (cashReceiptLike && finalFee !== undefined && nav > 0 && units > 0) {
-            const nextArrivalAmount = Math.max(0, nav * units - (finalFee ?? 0));
-            const arrivalAmount = Number(nextArrivalAmount.toFixed(2));
+            const arrivalAmount = fundNetArrivalAmount(nav * units, finalFee ?? 0);
             fundTransactionData.arrivalAmount = arrivalAmount;
             data.fundArrivalAmount = arrivalAmount;
             data.amount = arrivalAmount;
@@ -1094,24 +1284,15 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      if (finalType === TransactionType.expense || finalType === TransactionType.income) {
-        const finalDate = data.date instanceof Date ? data.date : existing.date;
-        const finalPostedAt = Object.prototype.hasOwnProperty.call(data, "postedAt")
-          ? (data.postedAt as Date | null)
-          : existing.postedAt;
-        data.statementMonth =
-          finalAccount && (finalAccount.kind === AccountKind.bank_credit || finalAccount.kind === AccountKind.loan) && finalAccount.billingDay
-            ? toStatementMonth(creditBillEffectiveDate({ type: finalType, date: finalDate, postedAt: finalPostedAt }) ?? finalDate, finalAccount.billingDay, finalAccount.billingDayTxPeriod)
-            : null;
-      }
-      if (!skipAutoRepaymentCategory && isCreditCardRepaymentTransfer({
+      if (isCreditCardRepaymentTransfer({
         type: finalType,
         accountKind: finalAccount?.kind,
         toAccountKind: finalToAccount?.kind,
       })) {
         data.categoryId = repaymentCategory?.id ?? null;
         data.categoryName = repaymentCategory?.name ?? CREDIT_CARD_REPAYMENT_CATEGORY_NAME;
-      } else if (skipAutoRepaymentCategory) {
+      } else if (convertedFromIncomeExpense && item.categoryId === undefined) {
+        // 收支行按对向账户改成转账，且不是信用卡还款：原来的收支分类不再适用。
         data.categoryId = null;
         data.categoryName = null;
       } else if (
@@ -1184,6 +1365,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // 这次批量实际写到的字段 → 统一的编辑维度（与单笔编辑共用 entry-edit-refresh 判定表）。
+    // 只改分类 / 备注 / 标签 / 往来对象不改变余额链：跳过账户余额重算与信用卡账单缓存刷新，
+    // 并把 balanceChanged=false 回给前端，让左侧余额数字不重绘。未识别的字段（基金专用列等）
+    // 映射为 null，保守按影响余额处理。
+    const changedFieldNames = Array.from(new Set(changed.map((item) => item.field)));
+    const editFields = changedFieldNames.length > 0 ? batchChangedFieldsToEditFields(changedFieldNames) : [];
+    const balanceChanged = editFields === null ? true : editFieldsAffectBalance(editFields);
+    const batchTouchesCreditBill = batchChangedFieldsAffectCreditBill(changedFieldNames);
+
     if (touchedRecordIds.size > 0 || fundPositionRecalcRequests.size > 0) {
       const touched = await prisma.txRecord.findMany({
         where: { id: { in: Array.from(touchedRecordIds) }, deletedAt: null, ...hidFilter },
@@ -1216,6 +1406,7 @@ export async function POST(req: NextRequest) {
       const metalAccountsToRecalc = new Set<string>();
 
       for (const r of touched) {
+        if (!balanceChanged) continue;
         if (r.accountId) balanceAccountIds.add(r.accountId);
         if (r.toAccountId) balanceAccountIds.add(r.toAccountId);
 
@@ -1242,7 +1433,6 @@ export async function POST(req: NextRequest) {
           if (!investIdForFee) continue;
           const feeEffectiveDate = r.fundConfirmDate ?? r.date;
           const feeRateRaw = await getFundFeeRateByDate(investIdForFee, r.fundCode, feeEffectiveDate, "buy");
-          const feeRate = feeRateRaw / 100;
           const amountAbs = Math.abs(Number(r.amount));
           const related = await prisma.txRecord.findMany({
             where: {
@@ -1291,7 +1481,7 @@ export async function POST(req: NextRequest) {
           const confirmedAmount = Math.max(0, amountAbs - refundAmount);
           const fee = fundFeeTouchedIds.has(r.id)
             ? Math.max(0, Number(r.fundFee ?? 0))
-            : Number((confirmedAmount * feeRate).toFixed(2));
+            : fundFeeFromRatePercent(confirmedAmount, feeRateRaw);
           const nav = Number(r.fundNav);
           const fundUnitsDecimals = await getAccountFundUnitsDecimals(investIdForFee);
           const units = calculateConfirmedBuyUnits({
@@ -1321,8 +1511,8 @@ export async function POST(req: NextRequest) {
           const grossAmount = nav * units;
           const fee = fundFeeTouchedIds.has(r.id)
             ? Math.max(0, Number(r.fundFee ?? 0))
-            : Number((grossAmount * (await getFundFeeRateByDate(investIdForFee, r.fundCode, r.fundConfirmDate ?? r.createdAt, "redeem")) / 100).toFixed(2));
-          const arrivalAmount = Number(Math.max(0, grossAmount - fee).toFixed(2));
+            : fundFeeFromRatePercent(grossAmount, await getFundFeeRateByDate(investIdForFee, r.fundCode, r.fundConfirmDate ?? r.createdAt, "redeem"));
+          const arrivalAmount = fundNetArrivalAmount(grossAmount, fee);
           await prisma.txRecord.update({
             where: { id: r.id },
             data: { fundFee: fee, fundArrivalAmount: arrivalAmount, amount: arrivalAmount },
@@ -1332,35 +1522,31 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      for (const acctId of balanceAccountIds) {
-        await recalcAndSaveAccountBalance(acctId).catch(() => {});
-      }
-      // 批量改分类/备注/标签/机构是日常操作，这类更新不改变账单金额与账期，没必要
-      // 为它把涉及的信用卡 140+ 期账单全部重算一遍。
-      const BILL_AFFECTING_BATCH_FIELDS = [
-        "date", "postedAt", "type", "amount", "inflow", "outflow",
-        "account", "viewAccount", "toAccount", "outflowAccount", "inflowAccount",
-        "liabilityAccount", "counterpartyAccount", "cashAccountId", "fundAccountId",
-        "fundSubtype", "fundNav", "fundUnits", "refundAmount", "fundArrivalAmount",
-      ] as const;
-      const batchTouchesCreditBill = updates.some((item) => {
-        const record = item as unknown as Record<string, unknown>;
-        return BILL_AFFECTING_BATCH_FIELDS.some((field) => record[field] !== undefined);
-      });
-      await invalidateCreditCardCycleCacheForAccountIds(balanceAccountIds, {
-        billImpact: batchTouchesCreditBill ? undefined : "unchanged",
-      }).catch(() => {});
+      if (balanceChanged) {
+        for (const acctId of balanceAccountIds) {
+          await recalcAndSaveAccountBalance(acctId).catch(() => {});
+        }
+        // 批量改分类/备注/标签/机构是日常操作，这类更新不改变账单金额与账期，没必要
+        // 为它把涉及的信用卡 140+ 期账单全部重算一遍（口径见 entry-edit-refresh）。
+        await invalidateCreditCardCycleCacheForAccountIds(balanceAccountIds, {
+          billImpact: batchTouchesCreditBill ? undefined : "unchanged",
+        }).catch(() => {});
 
-      for (const [acctId, codes] of fundCodesByInvestAcc.entries()) {
-        await recalcFundPositions(acctId, Array.from(codes)).catch(() => {});
+        for (const [acctId, codes] of fundCodesByInvestAcc.entries()) {
+          await recalcFundPositions(acctId, Array.from(codes)).catch(() => {});
+        }
+        for (const acctId of metalAccountsToRecalc) {
+          await recalcPreciousMetalPositions(acctId).catch(() => {});
+        }
       }
-      for (const acctId of metalAccountsToRecalc) {
-        await recalcPreciousMetalPositions(acctId).catch(() => {});
-      }
-      for (const id of touchedRecordIds) {
+      for (const id of balanceChanged
+        ? Array.from(touchedRecordIds)
+        : touched.filter((r) => r.type === TransactionType.investment).map((r) => r.id)) {
         await syncIndependentBusinessTransactionFromTxRecord(prisma, { businessEntryId: id }).catch(() => {});
       }
-      await syncFundTransactionsFromTxRecords(Array.from(touchedRecordIds), prisma).catch(() => {});
+      if (touched.some((r) => r.fundCode)) {
+        await syncFundTransactionsFromTxRecords(Array.from(touchedRecordIds), prisma).catch(() => {});
+      }
     }
 
     await saveEntryUndo(
@@ -1372,10 +1558,15 @@ export async function POST(req: NextRequest) {
     );
 
     // Client-side handles page refresh
+    const affectedAccountIds = Array.from(balanceAccountIds);
     return NextResponse.json({
       ok: true,
       updatedCount,
       changed,
+      accountIds: affectedAccountIds,
+      editFields: editFields ?? undefined,
+      balanceChanged,
+      balanceAccountIds: balanceChanged ? affectedAccountIds : [],
       notFoundIds: notFoundIds.length > 0 ? notFoundIds : undefined,
       skippedNoFlowSide: skippedNoFlowSide > 0 ? skippedNoFlowSide : undefined,
       skippedFeeUnsupported: skippedFeeUnsupported > 0 ? skippedFeeUnsupported : undefined,

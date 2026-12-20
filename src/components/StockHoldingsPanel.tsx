@@ -5,7 +5,8 @@ import { replaceCurrentRouteUrl } from "@/lib/client/route-url-sync";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pencil, RefreshCcw, SlidersHorizontal, Trash2 } from "lucide-react";
 
-import { formatCurrencyMoney, formatMoney, formatPercent } from "@/lib/format";
+import { formatCurrencyMoney, formatPercent } from "@/lib/format";
+import { formatStockQuantity, stockQuantityExportValue } from "@/lib/stock/market";
 import { pnlClassFromRedUp } from "@/lib/client/colors";
 import { showBlockingLoading } from "@/lib/client/blocking-loading";
 import { showConfirmDialog } from "@/lib/client/confirm-dialog";
@@ -34,6 +35,7 @@ import {
   AdvancedDataTable,
   AdvancedDataTableSelectionBadge,
   ROW_ACTION_BUTTON_BOX_CLASS,
+  TRANSACTION_TRADE_DATE_DESC_SORT,
   type AdvancedDataTableColumn,
 } from "@/components/AdvancedDataTable";
 import { BatchReplacePopoverButton, type BatchReplaceFieldConfig } from "@/components/BatchReplacePopoverButton";
@@ -42,7 +44,12 @@ import { DetailTablePaginationControls } from "@/components/DetailTablePaginatio
 import { useIsMobileDevice } from "@/components/DeviceKindProvider";
 import { MobileRecordCards, MobileSummaryGrid } from "@/components/mobile/MobileRecordCards";
 import { StockHoldingRowActions } from "@/components/StockHoldingRowActions";
-import { RepoLotsTable, type RepoLotRow, type StockRepoPanelData } from "@/components/repo-entry/RepoLotsTable";
+import {
+  RepoLotsTable,
+  type RepoBatchField,
+  type RepoLotRow,
+  type StockRepoPanelData,
+} from "@/components/repo-entry/RepoLotsTable";
 import { HANDSET_HIDDEN_CLASS, ViewExcelImportMenuButton, exportRowsToXlsx } from "@/components/ViewExcelImportMenuButton";
 import { todayDateLocalYmd } from "@/lib/date-utils";
 
@@ -313,7 +320,6 @@ export function StockHoldingsPanel({
   // 首屏是否直接落在逆回购由 URL `stockTab=repo` 决定（胶囊菜单的「股票」带这个参数进来）。
   const [repoOpen, setRepoOpen] = useState(initialRepoOpen);
   const [repoData, setRepoData] = useState<StockRepoPanelData | null>(repo ?? null);
-  const [repoLoading, setRepoLoading] = useState(false);
   /** 正在删除的逆回购存单 id（行内删除按钮置灰）。 */
   const [repoDeletingIds, setRepoDeletingIds] = useState<Set<string>>(new Set());
   // 逆回购存单背后的现金流水若已「对账」锁定，行内编辑只读、删除置灰 —— 与其它资产视图同口径。
@@ -671,7 +677,7 @@ export function StockHoldingsPanel({
           tx.market ?? "",
           tx.stockCode,
           tx.stockName ?? "",
-          tx.quantity ?? "",
+          stockQuantityExportValue(tx.quantity, tx.market, tx.stockCode),
           tx.price ?? "",
           tx.grossAmount ?? "",
           tx.netAmount ?? "",
@@ -715,7 +721,6 @@ export function StockHoldingsPanel({
 
   const loadRepoOverview = useCallback(async () => {
     if (!accountId) return;
-    setRepoLoading(true);
     try {
       const res = await fetch(`/api/v1/repo/overview?accountId=${encodeURIComponent(accountId)}`, { cache: "no-store" });
       const data = (await res.json().catch(() => null)) as
@@ -724,8 +729,6 @@ export function StockHoldingsPanel({
       if (data?.ok && data.data) setRepoData(data.data);
     } catch {
       /* 网络失败就保留上一次的数据，不把表清空 */
-    } finally {
-      setRepoLoading(false);
     }
   }, [accountId]);
 
@@ -734,22 +737,26 @@ export function StockHoldingsPanel({
    * 逆回购的条款（品种/本金/成交日/期限/到期日）只存在存单上，这里直接带上，窗口再按 lotId 校准一次。
    */
   const editRepoLot = useCallback((lot: RepoLotRow) => {
-    const entryId = lot.relatedEntryIds?.[0];
+    // 一行 = 一张存单（2026-12-14）：编辑按借出腿的现金分录定位整张存单，
+    // 本金用借出时的 lentPrincipal（回款后未回款余额已归零）。
+    const lotId = lot.lotId ?? lot.id;
+    const entryId = lot.lendEntryId ?? lot.relatedEntryIds?.[0];
     if (!entryId) return;
     window.dispatchEvent(
       new CustomEvent("mmh:repo:edit", {
         detail: {
           entryId,
-          lotId: lot.id,
+          lotId,
           stockAccountId: accountId || null,
           cashAccountId: lot.cashAccountId ?? null,
           code: lot.code,
-          principal: lot.principal,
+          principal: lot.lentPrincipal ?? lot.principal,
           tradeDate: lot.startDate,
           termDays: lot.termDays,
           maturityDate: lot.maturityDate,
           settled: lot.status === "closed",
-          reconciledReadOnly: repoLockedIds.has(lot.id),
+          note: lot.note ?? "",
+          reconciledReadOnly: repoLockedIds.has(lotId),
         },
       }),
     );
@@ -764,9 +771,11 @@ export function StockHoldingsPanel({
    * 而是在确认框里写清「存单和回款一起删、余额回补」。
    */
   const deleteRepoLot = useCallback(async (lot: RepoLotRow) => {
-    const entryId = lot.relatedEntryIds?.[0];
-    if (!entryId || repoDeletingIds.has(lot.id)) return;
-    if (repoLockedIds.has(lot.id)) {
+    // 一行 = 一张存单：删除按整张存单处理，入口用借出流水；确认框按借出时的本金显示。
+    const lotId = lot.lotId ?? lot.id;
+    const entryId = lot.lendEntryId ?? lot.relatedEntryIds?.[0];
+    if (!entryId || repoDeletingIds.has(lotId)) return;
+    if (repoLockedIds.has(lotId)) {
       window.alert(t("reconcile.lockedError"));
       return;
     }
@@ -774,7 +783,7 @@ export function StockHoldingsPanel({
       title: t("repoShell.deleteConfirmTitle"),
       message: t("repoShell.deleteConfirm", {
         name: lot.name,
-        principal: formatCurrencyMoney(lot.principal, currency),
+        principal: formatCurrencyMoney(lot.lentPrincipal ?? lot.principal, currency),
         startDate: lot.startDate ?? "-",
       }),
       confirmLabel: t("common.delete"),
@@ -782,7 +791,7 @@ export function StockHoldingsPanel({
       tone: "danger",
     });
     if (!confirmed) return;
-    setRepoDeletingIds((prev) => new Set(prev).add(lot.id));
+    setRepoDeletingIds((prev) => new Set(prev).add(lotId));
     const closeBlocking = showBlockingLoading(t("common.batchDeleting"));
     try {
       const result = await callDeleteEntries({ entryIds: [entryId], linkedAction: "deleteBusiness" });
@@ -802,11 +811,108 @@ export function StockHoldingsPanel({
       closeBlocking();
       setRepoDeletingIds((prev) => {
         const next = new Set(prev);
-        next.delete(lot.id);
+        next.delete(lotId);
         return next;
       });
     }
   }, [currency, loadRepoOverview, repoDeletingIds, repoLockedIds, t]);
+
+  /** 批量改存单条款：勾选存单后按存单提交，服务端重算借出腿、已回款的连回款腿一起重算。 */
+  const repoBatchFields = useMemo<BatchReplaceFieldConfig<RepoBatchField>[]>(() => [
+    {
+      value: "amount",
+      label: t("repoShell.colPrincipal"),
+      kind: "number",
+      placeholder: t("fundShell.batch.amountPlaceholder"),
+      hint: t("repoShell.batchPrincipalHint"),
+    },
+    {
+      value: "annualRate",
+      label: t("repoShell.colAnnualRate"),
+      kind: "number",
+      precision: 3,
+      placeholder: "0.000",
+      hint: t("repoShell.batchAnnualRateHint"),
+    },
+    {
+      value: "tradeDate",
+      label: t("repoShell.colTradeDate"),
+      kind: "date",
+      hint: t("repoShell.batchTradeDateHint"),
+    },
+    {
+      value: "maturityDate",
+      label: t("repoShell.colMaturityDate"),
+      kind: "date",
+      hint: t("repoShell.batchMaturityDateHint"),
+    },
+    {
+      value: "feeRatePercent",
+      label: t("repoShell.colFeeRate"),
+      kind: "number",
+      placeholder: "0.001",
+      precision: 5,
+      hint: t("repoShell.batchFeeRateHint"),
+    },
+    {
+      value: "fee",
+      label: t("txForm.fee"),
+      kind: "number",
+      placeholder: t("fundShell.batch.amountPlaceholder"),
+      hint: t("repoShell.batchFeeHint"),
+    },
+    {
+      value: "note",
+      label: t("repoForm.note"),
+      kind: "text",
+      allowEmpty: true,
+      hint: t("repoShell.batchNoteHint"),
+    },
+  ], [t]);
+
+  /** 单个字段的入参键：数字字段校验后转数字，日期 / 备注原样交服务端。 */
+  const repoBatchUpdate = useCallback((field: RepoBatchField, lotId: string, raw: string) => {
+    const text = String(raw ?? "").trim();
+    if (field === "note") return { lotId, note: text };
+    if (field === "tradeDate" || field === "maturityDate") return { lotId, [field]: text };
+    const numeric = Number(text.replace(/,/g, ""));
+    if (!Number.isFinite(numeric) || numeric < 0 || (field === "amount" && !(numeric > 0))) {
+      throw new Error(t("repoShell.batchInvalidValue"));
+    }
+    return { lotId, [field === "feeRatePercent" ? "ratePercent" : field]: numeric };
+  }, [t]);
+
+  const postRepoBatch = useCallback(async (updates: Array<Record<string, unknown>>) => {
+    const res = await fetch("/api/v1/repo/lots/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates }),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | { ok?: boolean; error?: string; updatedCount?: number }
+      | null;
+    if (!res.ok || !data?.ok) throw new Error(data?.error ?? t("stockPanel.error.batchUpdateFailed"));
+    dispatchFinanceDataChanged({
+      reason: "repo-batch-terms",
+      accountIds: accountId ? [accountId] : undefined,
+    });
+    await loadRepoOverview();
+    return t("repoShell.batchUpdated", { count: data.updatedCount ?? 0 });
+  }, [accountId, loadRepoOverview, t]);
+
+  const applyRepoBatch = useCallback(async (field: RepoBatchField, value: string, lotIds: string[]) => {
+    if (lotIds.length === 0) throw new Error(t("stockPanel.error.selectRowsFirst"));
+    return postRepoBatch(lotIds.map((lotId) => repoBatchUpdate(field, lotId, value)));
+  }, [postRepoBatch, repoBatchUpdate, t]);
+
+  /**
+   * 批量改字段的逐行落值（{列名} 公式各行算出的数不同时走它）：
+   * 与 applyRepoBatch 同一个端点，服务端的联动（条款 → 借出腿 / 回款腿 / 余额重折）不变。
+   */
+  const applyRepoBatchRows = useCallback(async (field: RepoBatchField, values: Array<{ id: string; value: string }>) => {
+    if (values.length === 0) throw new Error(t("stockPanel.error.selectRowsFirst"));
+    return postRepoBatch(values.map((item) => repoBatchUpdate(field, item.id, item.value)));
+  }, [postRepoBatch, repoBatchUpdate, t]);
 
   // cookie 在服务端渲染时读不到，挂载后再校准一次，避免选择框停在默认值。
   useEffect(() => {
@@ -964,7 +1070,7 @@ export function StockHoldingsPanel({
       filterText: (p) => String(p.units),
       filterNumber: (p) => p.units,
       sortValue: (p) => p.units,
-      render: (p) => <span className="text-slate-700">{formatMoney(p.units)}</span>,
+      render: (p) => <span className="text-slate-700">{formatStockQuantity(p.units, p.market, p.stockCode)}</span>,
     },
     {
       key: "avgCost",
@@ -1309,7 +1415,7 @@ export function StockHoldingsPanel({
         sortValue: (tx) => (tx.quantity == null ? null : Number(tx.quantity)),
         render: (tx) => (
           <span className="whitespace-nowrap tabular-nums text-slate-700">
-            {tx.quantity == null ? <span className="text-slate-300">-</span> : formatMoney(Number(tx.quantity))}
+            {tx.quantity == null ? <span className="text-slate-300">-</span> : formatStockQuantity(Number(tx.quantity), tx.market, tx.stockCode)}
           </span>
         ),
       },
@@ -1538,62 +1644,47 @@ export function StockHoldingsPanel({
   const renderPositionActions = (position: StockPosition, index: number) =>
     positionColumns.find((column) => column.key === "actions")?.render?.(position, index) ?? null;
 
+  // 占款口径就地切换：改完列表的「占款/预计利息」立刻按新口径重算。
+  const repoOccupiedModeControl = (
+    <label
+      className="flex h-7 shrink-0 items-center gap-1.5 rounded border border-slate-200 bg-white px-2 text-xs text-slate-500"
+      title={t("repoForm.occupiedMode.hint")}
+    >
+      <span className="whitespace-nowrap">{t("repoForm.occupiedMode.label")}</span>
+      <select
+        value={repoOccupiedMode}
+        onChange={(event) => void changeRepoOccupiedMode(event.target.value as RepoOccupiedDaysMode)}
+        className="h-5 cursor-pointer rounded border-0 bg-transparent pr-1 text-xs text-slate-700 outline-none"
+      >
+        <option value="actual">{t("repoForm.occupiedMode.actual")}</option>
+        <option value="term">{t("repoForm.occupiedMode.term")}</option>
+        <option value="arrival_gap">{t("repoForm.occupiedMode.arrival_gap")}</option>
+      </select>
+    </label>
+  );
+
   const positionToolbar = (
-    <div data-advanced-table-toolbar className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-left text-xs text-slate-500">
-        {/* 余额后面带上实际资金账户名：多只资金账户并存时，用户才知道这个数字是谁的。 */}
-        <span className="flex h-6 min-w-0 shrink items-center" title={stockCashAccountHoverTitle ?? stockCashAccountName ?? undefined}>
-          <span className="shrink-0">{t("stockPanel.cashBalanceLabel")}</span>
-          {stockCashAccountName ? (
-            <span className="ml-1 max-w-[12rem] truncate text-slate-400">{stockCashAccountName}</span>
-          ) : null}
-          <span className={`ml-2 shrink-0 font-semibold tabular-nums ${pnlClass(cashBalance, isRedUp)}`}>{formatCurrencyMoney(cashBalance, currency)}</span>
-        </span>
-        {repoOpen ? (
-          <span className="flex h-6 shrink-0 items-center gap-3">
-            <span>
-              {t("stockPanel.repoOpenPrincipal")}
-              <span className={`ml-1.5 font-semibold tabular-nums ${pnlClass(repoData?.totalPrincipal ?? 0, isRedUp)}`}>
-                {formatCurrencyMoney(repoData?.totalPrincipal ?? 0, currency)}
-              </span>
-            </span>
-            <span>
-              {t("stockPanel.repoExpectedInterest")}
-              <span className={`ml-1.5 font-semibold tabular-nums ${pnlClass(repoData?.totalExpectedInterest ?? 0, isRedUp)}`}>
-                {formatCurrencyMoney(repoData?.totalExpectedInterest ?? 0, currency)}
-              </span>
-            </span>
-            <span>
-              {t("stockPanel.repoRealized")}
-              <span className={`ml-1.5 font-semibold tabular-nums ${pnlClass(repoData?.totalRealizedProfit ?? 0, isRedUp)}`}>
-                {formatCurrencyMoney(repoData?.totalRealizedProfit ?? 0, currency)}
-              </span>
-            </span>
-            {repoLoading ? <span className="text-[10px] text-slate-400">…</span> : null}
+    <div data-advanced-table-toolbar className="flex shrink-0 items-center justify-end gap-2">
+      {/* 逆回购页签不显示这条信息（2026-12-14 用户：「这个不用显示，只要显示右边的占款口径
+          与表头设置按钮在同一行」）：桌面端占款口径进表格工具栏，手机端留在这条工具条上。 */}
+      {repoOpen ? null : (
+        <div className="advanced-table-toolbar-scroll flex min-w-0 flex-1 items-center gap-x-3 overflow-x-auto text-left text-xs text-slate-500 [&>*]:shrink-0">
+          {/* 余额后面带上实际资金账户名：多只资金账户并存时，用户才知道这个数字是谁的。 */}
+          <span className="flex h-6 min-w-0 shrink items-center" title={stockCashAccountHoverTitle ?? stockCashAccountName ?? undefined}>
+            <span className="shrink-0">{t("stockPanel.cashBalanceLabel")}</span>
+            {stockCashAccountName ? (
+              <span className="ml-1 max-w-[12rem] truncate text-slate-400">{stockCashAccountName}</span>
+            ) : null}
+            <span className={`ml-2 shrink-0 font-semibold tabular-nums ${pnlClass(cashBalance, isRedUp)}`}>{formatCurrencyMoney(cashBalance, currency)}</span>
           </span>
-        ) : null}
-      </div>
-      <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap pb-0.5 text-xs md:overflow-visible [&>*]:shrink-0">
+        </div>
+      )}
+      <div className="advanced-table-toolbar-scroll flex min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap text-xs md:overflow-visible [&>*]:shrink-0">
         {/* 逆回购页签**不放**卡片内记账按钮（2026-11-12 用户：「逆回购卡片不要显示『记一笔』」）：
             记账入口统一收敛到右上角胶囊菜单「股票 › 逆回购」，卡片只负责展示存单，
             同一动作不再有两个入口。 */}
         {repoOpen ? (
-          // 占款口径就地切换：改完列表的「占款/预计利息」立刻按新口径重算。
-          <label
-            className="flex h-7 items-center gap-1.5 rounded border border-slate-200 bg-white px-2 text-xs text-slate-500"
-            title={t("repoForm.occupiedMode.hint")}
-          >
-            <span className="whitespace-nowrap">{t("repoForm.occupiedMode.label")}</span>
-            <select
-              value={repoOccupiedMode}
-              onChange={(event) => void changeRepoOccupiedMode(event.target.value as RepoOccupiedDaysMode)}
-              className="h-5 cursor-pointer rounded border-0 bg-transparent pr-1 text-xs text-slate-700 outline-none"
-            >
-              <option value="actual">{t("repoForm.occupiedMode.actual")}</option>
-              <option value="term">{t("repoForm.occupiedMode.term")}</option>
-              <option value="arrival_gap">{t("repoForm.occupiedMode.arrival_gap")}</option>
-            </select>
-          </label>
+          repoOccupiedModeControl
         ) : (
           <>
             <ViewExcelImportMenuButton
@@ -1673,6 +1764,10 @@ export function StockHoldingsPanel({
                 onDelete={(lot) => void deleteRepoLot(lot)}
                 deletingIds={repoDeletingIds}
                 lockedIds={repoLockedIds}
+                batchFields={repoBatchFields}
+                onBatchApply={applyRepoBatch}
+                onBatchApplyRows={applyRepoBatchRows}
+                isRedUp={isRedUp}
               />
             ) : (
               <MobileRecordCards
@@ -1771,7 +1866,8 @@ export function StockHoldingsPanel({
             信息条与按钮挂 `data-advanced-table-toolbar`：顶部 12px 留白归零、底色取卡片色，
             于是「页签条 → 信息条 → 表头灰带」是同一块底色，不出现第二块背景。 */}
         <div className="ft-card-surface ft-card-surface-fill">
-          {positionToolbar}
+          {/* 逆回购页签不再单起一条信息条：占款口径交给表格工具栏，与「表头设置」同一行。 */}
+          {repoOpen ? null : positionToolbar}
 
           <div className="min-h-0 flex-1">
             {repoOpen ? (
@@ -1782,6 +1878,11 @@ export function StockHoldingsPanel({
                 onDelete={(lot) => void deleteRepoLot(lot)}
                 deletingIds={repoDeletingIds}
                 lockedIds={repoLockedIds}
+                batchFields={repoBatchFields}
+                onBatchApply={applyRepoBatch}
+                onBatchApplyRows={applyRepoBatchRows}
+                occupiedModeControl={repoOccupiedModeControl}
+                isRedUp={isRedUp}
               />
             ) : (
               <AdvancedDataTable
@@ -1856,6 +1957,7 @@ export function StockHoldingsPanel({
               ) : (
                 <AdvancedDataTable
                   storageKey="mmh_stock_shell_detail_advanced_table_v2"
+                  defaultSort={TRANSACTION_TRADE_DATE_DESC_SORT}
                   resetKey={`${accountId}:${selectedPosition.stockCode}`}
                   columns={transactionColumns}
                   rows={transactions}

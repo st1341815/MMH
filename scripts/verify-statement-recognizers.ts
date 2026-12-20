@@ -44,6 +44,7 @@ import { buildStatementTableText, classifyPdfParseError } from "../src/lib/mail/
 import { installPdfCanvasShim } from "../src/lib/mail/pdf-canvas-shim";
 import { STATEMENT_IMPORT_FIELD_HEADERS } from "../src/lib/statement/header-catalog";
 import { parseStatementTemplateRows } from "../src/lib/statement/excel-preview";
+import { inferKnownStatementMerchant } from "../src/lib/statement/merchant-inference";
 
 type Sheet = { sheetName: string; rows: string[][] };
 
@@ -382,7 +383,7 @@ check("普通财智文件（无中石化活动类型）仍判 caizhi，不被吞
   assert.equal(out.rows[1][CAIZHI_COL.account], "付斌的招行2758");
 });
 
-// eml 账单的「交易信息」11 列与「付费信息」5 列（用户 2026-11-22 口径：原表字段全进备注）。
+// eml 账单的「交易信息」11 列与「付费信息」5 列（备注只留可读文本：油品/地点、充值地点/收款方式）。
 const SINOPEC_EMAIL_TRADE: string[][] = [
   ["卡号", "持卡人", "交易时间", "交易类型", "油品", "数量(升)", "单价(元)", "金额(元)", "奖励分值", "余额(元)", "地点"],
   ["1000113200006508614", "付斌", "2024-01-02 07:30:04", "消费", "95号汽油", "42.56", "7.99", "340.0", "0.0", "4360.0", "扬州邗城站"],
@@ -393,7 +394,7 @@ const SINOPEC_EMAIL_PAYMENT: string[][] = [
   ["2", "2024-01-10 12:16:51", "江苏支付宝第一商户", "支付宝", "110.0"],
 ];
 
-check("eml 交易信息表：命中 sinopec，升数/单价/地点/油品全部写进备注", () => {
+check("eml 交易信息表：命中 sinopec，备注只留油品与地点，不拼字段:值", () => {
   const out = parse("sinopec-email-trade", SINOPEC_EMAIL_TRADE, "中石化加油卡_账单导入_2024-01.xlsx");
   assert.equal(out.template, "sinopec");
   assert.equal(out.rows.length - 1, 1);
@@ -404,16 +405,16 @@ check("eml 交易信息表：命中 sinopec，升数/单价/地点/油品全部�
   assert.equal(row[CAIZHI_COL.category], "加油");
   assert.equal(row[8], "中国石化");
   const remark = row[10];
-  for (const field of ["油品:95号汽油", "数量(升):42.56", "单价(元):7.99", "地点:扬州邗城站", "余额(元):4360.0"]) {
-    assert.ok(remark.includes(field), `备注应含 ${field}，实际 ${remark}`);
-  }
+  assert.equal(remark, "95号汽油 扬州邗城站");
+  // 不再把结构化原列拼进备注。
+  assert.doesNotMatch(remark, /油品:|数量\(升\):|单价\(元\):|地点:|余额\(元\):/);
   // 账户统一属性（卡号/持卡人/交易类型）不进备注。
   for (const field of ["持卡人", "卡号", "交易类型"]) {
     assert.ok(!remark.includes(field), `备注不应含账户属性 ${field}，实际 ${remark}`);
   }
 });
 
-check("eml 付费信息表：充值按收入落钱包，地点/收款方式进备注", () => {
+check("eml 付费信息表：充值按收入落钱包，备注只留地点/收款方式", () => {
   const sheets: Sheet[] = [
     { sheetName: "交易信息", rows: SINOPEC_EMAIL_TRADE },
     { sheetName: "付费信息", rows: SINOPEC_EMAIL_PAYMENT },
@@ -423,8 +424,8 @@ check("eml 付费信息表：充值按收入落钱包，地点/收款方式进�
   const topups = out.rows.slice(1).filter((r) => r[CAIZHI_COL.majorType] === "收入");
   assert.equal(topups.length, 2);
   assert.equal(topups[0][CAIZHI_COL.inflow], "305.54");
-  assert.ok(topups[0][10].includes("地点:易捷红包充值网点1"));
-  assert.ok(topups[1][10].includes("收款方式:支付宝"));
+  assert.equal(topups[0][10], "易捷红包充值网点1");
+  assert.equal(topups[1][10], "江苏支付宝第一商户 支付宝");
 });
 
 (async () => {
@@ -465,14 +466,13 @@ const emlFile = new File(
 );
 const emlSheets = await readStatementSheetRows(emlFile);
 const emlOut = parseStatementSheetsStandard(emlSheets, { sourceFileName: emlFile.name, fundAware: true });
-check("eml 经 readStatementSheetRows → 识别器 → 消费/充值记录（含升数/单价/地点备注）", () => {
+check("eml 经 readStatementSheetRows → 识别器 → 消费/充值记录（备注为油品+地点）", () => {
   assert.equal(emlOut.template, "sinopec");
   assert.equal(emlOut.rows.length - 1, 2); // 1 消费 + 1 充值
   const fuel = emlOut.rows[1];
   assert.equal(fuel[CAIZHI_COL.account], "中石化加油卡");
-  assert.match(fuel[10], /数量\(升\):42\.56/);
-  assert.match(fuel[10], /单价\(元\):7\.99/);
-  assert.match(fuel[10], /地点:扬州邗城站/);
+  assert.equal(fuel[10], "95号汽油 扬州邗城站");
+  assert.doesNotMatch(fuel[10], /数量\(升\):|单价\(元\):|地点:/);
 });
 
 // 邮箱链路：mail.html 是已解码的 UTF-8 HTML 字符串（imap-client 的 simpleParser 已解 QP）。
@@ -483,7 +483,7 @@ const MAIL_HTML = [
   "</table></body></html>",
 ].join("");
 
-check("邮箱链路 mail.html（已解码 HTML）走 parseHtmlSheets → sinopec，升数/单价/地点进备注", () => {
+check("邮箱链路 mail.html（已解码 HTML）走 parseHtmlSheets → sinopec，备注为油品+地点", () => {
   const sheets = parseHtmlSheets(MAIL_HTML);
   assert.equal(sheets.length, 1);
   assert.equal(sheets[0].sheetName, "交易信息");
@@ -491,10 +491,8 @@ check("邮箱链路 mail.html（已解码 HTML）走 parseHtmlSheets → sinopec
   assert.equal(out.template, "sinopec");
   assert.equal(out.rows.length - 1, 1);
   assert.equal(out.rows[1][CAIZHI_COL.account], "中石化加油卡");
-  assert.match(out.rows[1][10], /数量\(升\):42\.56/);
-  assert.match(out.rows[1][10], /单价\(元\):7\.99/);
-  assert.match(out.rows[1][10], /地点:扬州邗城站/);
-  assert.doesNotMatch(out.rows[1][10], /持卡人|卡号|交易类型/);
+  assert.equal(out.rows[1][10], "95号汽油 扬州邗城站");
+  assert.doesNotMatch(out.rows[1][10], /数量\(升\):|单价\(元\):|地点:|持卡人|卡号|交易类型/);
 });
 
 // PDF 表格优先（农商行电子流水）：
@@ -641,6 +639,82 @@ check("PDF 解析：没有原生 canvas 时自补 DOMMatrix", () => {
     if (original === undefined) delete scope.DOMMatrix;
     else scope.DOMMatrix = original;
   }
+});
+
+// 工行账单「京东支付-京东商城平台商户」：多字段拼接后不能把日期/金额当商户名截进来。
+check("商户推断：京东支付不吞掉 rawText 的日期与金额", () => {
+  const icbcRow = "2018-11-20 银联在线支付 京东支付-京东商城平台商户 4,289.98/RMB(支出)";
+  const inferred = inferKnownStatementMerchant({
+    institution: "京东",
+    counterparty: "京东商城平台商户",
+    remark: "京东支付-京东商城平台商户",
+    rawText: icbcRow,
+  });
+  assert.equal(inferred.counterparty, "京东商城平台商户");
+  const fromRawRow = inferKnownStatementMerchant({
+    remark: "京东支付-京东商城平台商户",
+    rawText: icbcRow,
+  });
+  assert.equal(fromRawRow.counterparty, "京东商城平台商户");
+});
+
+// 工行 0839 历史明细（PDF 转 Excel 后表头残缺：B 列表头是 `^`、`账户` 列整列为空、
+// 时间列叫 `入账日期`、金额在 `流入/流出` + `入账金额`、对手账户在 `对手账户`）。
+// 以前这类表本地解析 0 条 → 退回服务端按行文本兜底，整行 TSV 被拼进备注，对手账户也丢了。
+check("表头残缺的工行流水：按列解析，备注只留备注列，转账对手账户不丢", () => {
+  const rows = [
+    ["入账日期", "^", "账户", "", "交易币种", "流入", "流出", "入账币种", "入账金额", "", "", "", "对手账户", "类型", "分类", "备注", ""],
+    ["2019/06/12 10:51:07", "付斌·工行·0839", "", "借", "人民币", "", "4,988.00", "人民币", "4,988.00", "4,988.00", "-4,988.00", "", "", "支出", "", "苏宁易购", ""],
+    ["2022/01/22 21:23:38", "付斌·工行·0839", "", "贷", "人民币", "109.38 ", "", "人民币", "109.38 ", "109.38 ", "-55.00 ", "付斌", "付斌·招行·2758", "转账", "", "银联转账（云闪付）", ""],
+    ["2021/09/05 08:10:36", "付斌·工行·0847", "", "贷", "人民币", "1,169.00", "", "人民币", "1,169.00", "1,169.00", "-1,908.98", "", "", "支出", "", "", ""],
+  ];
+  const items = parseStatementTemplateRows(rows, "牡丹卡", STATEMENT_IMPORT_FIELD_HEADERS, TEMPLATE_GUIDE_TITLE_HINTS);
+  assert.equal(items.length, 3);
+  const expense = items[0];
+  assert.equal(expense.date, "2019-06-12 10:51:07");
+  assert.equal(expense.amount, 4988);
+  assert.equal(expense.account, "付斌·工行·0839");
+  assert.equal(expense.remark, "苏宁易购");
+  assert.ok(!/\t/.test(expense.remark ?? "") && !(expense.remark ?? "").includes("付斌"), "备注不能是整行拼接");
+  const transfer = items[1];
+  assert.equal(transfer.type, "transfer");
+  assert.equal(transfer.account, "付斌·工行·0839");
+  assert.equal(transfer.fromAccount, "付斌·招行·2758");
+  assert.equal(transfer.toAccount, "付斌·工行·0839");
+  assert.equal(transfer.transferDirection, "in");
+  assert.equal(transfer.rawCounterAccount, "付斌·招行·2758");
+  assert.equal(transfer.remark, "银联转账（云闪付）");
+  assert.equal(items[2].remark, "", "备注列为空时不能拿整行兜底");
+  assert.equal(items[2].type, "expense", "类型=支出的流入是退款冲抵，不能变成收入");
+  assert.equal(items[2].inflow, 1169);
+  assert.equal(items[2].outflow, undefined);
+});
+
+// 工行信用卡账单：借贷标志=贷、流入>0、类型=支出的行是退款/费用冲抵（支付宝、电话银行、
+// 减免年费等），不是收入；只有类型=转账且带对手账户的流入才是还款/资金账户转入。
+check("信用卡流入：退款行落支出+流入，还款行落转账，都不落收入", () => {
+  const rows = [
+    ["入账日期", "^", "账户", "", "交易币种", "流入", "流出", "入账币种", "入账金额", "", "", "", "对手账户", "类型", "分类", "备注", ""],
+    ["2026/02/02 22:23:01", "付斌·工行·0839", "", "贷", "人民币", "630.46", "", "人民币", "630.46", "630.46", "0.00", "", "", "支出", "", "支付宝", ""],
+    ["2025/08/11 13:57:53", "付斌·工行·0839", "", "贷", "人民币", "44.50", "", "人民币", "44.50", "44.50", "0.00", "", "", "支出", "", "支付宝", ""],
+    ["2020/07/31 15:54:02", "付斌·工行·0839", "", "贷", "人民币", "298.93", "", "人民币", "298.93", "298.93", "-984.07", "", "", "支出", "", "电话银行", ""],
+    ["2026/06/20 10:00:00", "付斌·工行·0839", "", "贷", "人民币", "100.00", "", "人民币", "100.00", "100.00", "0.00", "", "付斌·招行·2758", "转账", "", "银联转账（云闪付）", ""],
+  ];
+  const items = parseStatementTemplateRows(rows, "牡丹卡", STATEMENT_IMPORT_FIELD_HEADERS, TEMPLATE_GUIDE_TITLE_HINTS);
+  assert.equal(items.length, 4);
+  for (const refund of items.slice(0, 3)) {
+    assert.equal(refund.type, "expense");
+    assert.equal(refund.inflow, refund.amount);
+    assert.equal(refund.outflow, undefined);
+  }
+  assert.equal(items[0].inflow, 630.46);
+  assert.equal(items[2].inflow, 298.93);
+  const repayment = items[3];
+  assert.equal(repayment.type, "transfer");
+  assert.equal(repayment.transferDirection, "in");
+  assert.equal(repayment.fromAccount, "付斌·招行·2758");
+  assert.equal(repayment.toAccount, "付斌·工行·0839");
+  assert.ok(items.every((item) => item.type !== "income"), "信用卡账单不应出现收入行");
 });
 
 console.log(`\ncheck:recognizer ok（${assertionCount} 条断言）`);

@@ -37,6 +37,76 @@ export type EntryEditField =
   | "location"
   | "reconcile";
 
+/**
+ * batch-update 响应里 `changed[].field` → 统一的编辑维度与账单影响。
+ *
+ * 一张表同时回答两件事：
+ *   - `editField`：落到哪个编辑维度；null = 未识别的基金专用列，调用方保守按影响余额处理。
+ *   - `creditBill`：是否可能改变信用卡账单（备注 / 分类 / 标签 / 机构不影响）。
+ * 未列出的字段按「影响余额 + 影响账单」保守处理。
+ */
+type BatchChangedFieldRule = { editField: EntryEditField | null; creditBill: boolean };
+
+const BATCH_CHANGED_FIELD_RULES: Record<string, BatchChangedFieldRule> = {
+  date: { editField: "date", creditBill: true },
+  postedAt: { editField: "postedAt", creditBill: true },
+  type: { editField: "type", creditBill: true },
+  amount: { editField: "amount", creditBill: true },
+  inflow: { editField: "amount", creditBill: true },
+  outflow: { editField: "amount", creditBill: true },
+  account: { editField: "account", creditBill: true },
+  viewAccount: { editField: "account", creditBill: true },
+  toAccount: { editField: "transferCounterparty", creditBill: true },
+  outflowAccount: { editField: "account", creditBill: true },
+  inflowAccount: { editField: "account", creditBill: true },
+  liabilityAccount: { editField: "account", creditBill: true },
+  counterpartyAccount: { editField: "transferCounterparty", creditBill: true },
+  cashAccountId: { editField: "account", creditBill: true },
+  fundAccountId: { editField: "account", creditBill: true },
+  cashAccount: { editField: "account", creditBill: true },
+  fundAccount: { editField: "account", creditBill: true },
+  categoryId: { editField: "category", creditBill: false },
+  institution: { editField: "counterparty", creditBill: false },
+  tagId: { editField: "tags", creditBill: false },
+  appendTagId: { editField: "tags", creditBill: false },
+  remark: { editField: "note", creditBill: false },
+  // 基金专用列：不改变普通收支余额/账单口径，但也不在统一编辑维度里 → editField 为 null。
+  fundConfirmDate: { editField: null, creditBill: false },
+  fundArrivalDate: { editField: null, creditBill: false },
+  feeRate: { editField: null, creditBill: false },
+  fundFee: { editField: null, creditBill: false },
+};
+
+export function batchChangedFieldsToEditFields(fields: Iterable<string>): EntryEditField[] | null {
+  const result = new Set<EntryEditField>();
+  for (const field of fields) {
+    const rule = BATCH_CHANGED_FIELD_RULES[field];
+    if (!rule || rule.editField === null) return null;
+    result.add(rule.editField);
+  }
+  return Array.from(result);
+}
+
+export function batchChangedFieldsAffectCreditBill(fields: Iterable<string>): boolean {
+  for (const field of fields) {
+    const rule = BATCH_CHANGED_FIELD_RULES[field];
+    if (!rule || rule.creditBill) return true;
+  }
+  return false;
+}
+
+/** 这些维度会改变账户余额 / 逐笔余额链；其余（分类、备注、标签、往来对象）只改行文本。 */
+export function editFieldsAffectBalance(fields: readonly EntryEditField[]): boolean {
+  return fields.some((field) =>
+    field === "amount"
+    || field === "date"
+    || field === "postedAt"
+    || field === "account"
+    || field === "transferCounterparty"
+    || field === "type",
+  );
+}
+
 export type EntryEditRefreshContext = {
   /** 当前视图正在生效的筛选列（只传有值的 key，见 detail-query-filters 的 DETAIL_FILTER_KEYS）。 */
   activeFilterKeys?: Iterable<string>;
@@ -106,8 +176,9 @@ const FIELD_FILTER_KEYS: Record<EntryEditField, readonly string[]> = {
 /**
  * 每个维度的固定影响；与视图无关的部分。
  *
- * 金额是这里的关键一行：行集合、顺序、窗口总数都不变，只有逐笔余额链、期初余额
- * 和账户余额会变 —— 前两者都能本地算，账户余额由事件自己刷。
+ * 金额与类型是这里的关键两行：行集合、顺序、窗口总数都不变，只有逐笔余额链、
+ * 期初余额和账户余额会变 —— 前两者都能本地算，账户余额由事件自己刷。
+ * 「收入 ↔ 支出」只是同一行换了标签与符号，按金额同档处理，绝不能整份重拉。
  */
 const FIELD_EFFECTS: Partial<Record<EntryEditField, Partial<EntryEditRefreshPlan>>> = {
   amount: {
@@ -142,11 +213,11 @@ const FIELD_EFFECTS: Partial<Record<EntryEditField, Partial<EntryEditRefreshPlan
     dropForeignScopes: true,
   },
   type: {
-    patchRow: false,
+    // 收入 ↔ 支出互换：行还在原位（date / dayOrder 没动）、所属账户没动，
+    // 变的只有标签与金额符号。和改金额一样能就地补丁 + 本地重算余额链；
+    // 只有命中类型类筛选、或「有余额列 + 子集缓存」时才需要重取。
     recalcRunningBalance: true,
     invalidateOpeningBalance: true,
-    windowCountMayChange: true,
-    refetch: "scopes",
   },
   reconcile: {},
 };
@@ -179,10 +250,10 @@ export function planEntryEditRefresh(
     // 改日期只有存在第二层时间窗口时才可能让行进出窗口；没有窗口时窗口总数不变，
     // 但仍要重取（顺序变了）。
     if (field === "date" && context.hasDateRange) plan.windowCountMayChange = true;
-    // 金额只动「这一行 + 之后的余额链」。余额链要能在本地重算，前提是这份缓存是
-    // 完整行集：子集（隐藏收益 / 筛过的结果集）缺行，推不出来 —— 有余额列时必须
-    // 落回重取；没有余额列（全部收支 / 标签 / 投资）就没有人读那条链，照旧本地补。
-    if (field === "amount"
+    // 金额 / 类型只动「这一行 + 之后的余额链」。余额链要能在本地重算，前提是这份
+    // 缓存是完整行集：子集（隐藏收益 / 筛过的结果集）缺行，推不出来 —— 有余额列时
+    // 必须落回重取；没有余额列（全部收支 / 标签 / 投资）就没有人读那条链，照旧本地补。
+    if ((field === "amount" || field === "type")
       && context.showsRunningBalance
       && context.partialCache) {
       plan.refetch = "scopes";

@@ -30,10 +30,13 @@ const HALF_WIDTH_MAP: Record<string, string> = {
   "．": ".", "。": ".",
   "＋": "+", "－": "-", "＊": "*", "／": "/",
   "（": "(", "）": ")", "｛": "{", "｝": "}", "　": " ",
+  // 中文标点状态下的方头括号 / 空心括号也当花括号：算式里没有方括号语义，
+  // 用户按「{」却打出「【」时，落进来只会被白名单清掉（表现为按键没反应）。
+  "【": "{", "】": "}", "〖": "{", "〗": "}", "﹛": "{", "﹜": "}",
 };
 
 function sanitizeCalcInputValue(raw: string, allowAmountFieldReferences = false) {
-  const normalized = raw.replace(/[０-９．。＋－＊／（）｛｝　]/g, (ch) => HALF_WIDTH_MAP[ch] ?? ch);
+  const normalized = raw.replace(/[０-９．。＋－＊／（）｛｝【】〖〗﹛﹜　]/g, (ch) => HALF_WIDTH_MAP[ch] ?? ch);
   return allowAmountFieldReferences
     ? normalized.replace(/[^\d+\-*/().\s{}A-Za-z\u3400-\u9fff]/g, "")
     : normalized.replace(/[^\d+\-*/().\s]/g, "");
@@ -164,6 +167,12 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
    */
   const [dashPlaceholderCleared, setDashPlaceholderCleared] = useState(false);
   const [dashTyped, setDashTyped] = useState(false);
+  /**
+   * 中文输入法打「（）」是组合输入：onChange 期间把全角括号归一成半角会让受控值
+   * 在组合途中被重写，后半个「）」就吞掉了（2026-12-14 用户「无法输入右括号」）。
+   * 组合期间原样收下，组合结束再归一化。
+   */
+  const composingRef = useRef(false);
   const isDashOnly = value.trim() === "-";
   const visibleValue = isDashOnly && dashPlaceholderCleared && !dashTyped ? "" : value;
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -174,7 +183,13 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
   const formatValue = useCallback((num: number) => num.toFixed(precision), [precision]);
 
   const doEval = useCallback((expression: string) => {
-    if (allowAmountFieldReferences && hasAmountFieldReference(expression)) return;
+    const trimmed = expression.trim();
+    if (allowAmountFieldReferences && hasAmountFieldReference(trimmed)) {
+      // {列名} 没法在弹层里算出数（每行/每笔的基数不同）：原样回填到字段，
+      // 由批量应用逐行求值。以前这里直接 return，表现为「按什么都没反应」。
+      onChange(trimmed);
+      return;
+    }
     const computed = evaluateCalcInputExpression(expression, numVal);
     if (computed != null) onChange(formatValue(computed));
   }, [allowAmountFieldReferences, formatValue, numVal, onChange]);
@@ -214,10 +229,15 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
   useEffect(() => {
     if (!open) return;
     const handler = (e: KeyboardEvent) => {
-      if (/^[\d+\-*/().]$/.test(e.key)) {
+      // 中文输入法的全角标点（（）＋－＊／１２３）按同一套映射归一，否则按不出来。
+      const key = HALF_WIDTH_MAP[e.key] ?? e.key;
+      // 能引用列名的字段，小键盘也收 { }：公式在这里算不了，回车时原样送回字段。
+      const accepted = /^[\d+\-*/().]$/.test(key)
+        || (allowAmountFieldReferences && (key === "{" || key === "}"));
+      if (accepted) {
         e.preventDefault();
-        setExpr((prev) => prev + e.key);
-      } else if (e.key === "Enter" || e.key === "=") {
+        setExpr((prev) => prev + key);
+      } else if (key === "Enter" || key === "=") {
         e.preventDefault();
         doEval(expr);
         setOpen(false);
@@ -231,7 +251,7 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [open, expr, doEval]);
+  }, [open, expr, doEval, allowAmountFieldReferences]);
 
   function press(key: string) {
     if (key === "=") {
@@ -274,6 +294,8 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
     setDashPlaceholderCleared(false);
     setDashTyped(false);
     const raw = sanitizeCalcInputValue(visibleValue, allowAmountFieldReferences).trim();
+    // 输入法组合结束时没归一掉的全角字符（如「（）」），失焦时统一归一。
+    if (raw !== visibleValue.trim()) onChange(raw);
     if (isPlainSignedNumber(raw)) {
       const parsed = Number(raw);
       if (Number.isFinite(parsed)) {
@@ -322,7 +344,15 @@ export const CalcInput = forwardRef<HTMLInputElement, CalcInputProps>(function C
         value={visibleValue}
         disabled={disabled}
         readOnly={readOnly}
-        onChange={(e) => handleInputChange(e.target.value)}
+        onChange={(e) => {
+          if (composingRef.current) onChange(e.target.value);
+          else handleInputChange(e.target.value);
+        }}
+        onCompositionStart={() => { composingRef.current = true; }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          handleInputChange(e.currentTarget.value);
+        }}
         onFocus={() => { setDashPlaceholderCleared(true); setDashTyped(false); }}
         onKeyDown={readOnly ? undefined : handleInputKeyDown}
         onBlur={readOnly ? () => { setDashPlaceholderCleared(false); setDashTyped(false); } : handleInputBlur}

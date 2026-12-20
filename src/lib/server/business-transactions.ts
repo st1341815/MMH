@@ -38,6 +38,7 @@ async function softDeleteIndependentBusinessProjection(client: TxClient, entryId
     client.depositTransaction.updateMany({ where: { id: entryId, deletedAt: null }, data: { deletedAt } }),
     client.preciousMetalTransaction.updateMany({ where: { id: entryId, deletedAt: null }, data: { deletedAt } }),
     client.stockTransaction.updateMany({ where: { id: entryId, deletedAt: null }, data: { deletedAt } }),
+    client.exchangeFundTransaction.updateMany({ where: { id: entryId, deletedAt: null }, data: { deletedAt } }),
     client.propertyTransaction.updateMany({ where: { id: entryId, deletedAt: null }, data: { deletedAt } }),
     client.entryBusinessLink.updateMany({
       where: {
@@ -50,6 +51,7 @@ async function softDeleteIndependentBusinessProjection(client: TxClient, entryId
           { depositTransactionId: entryId },
           { preciousMetalTransactionId: entryId },
           { stockTransactionId: entryId },
+          { exchangeFundTransactionId: entryId },
           { propertyTransactionId: entryId },
         ],
       },
@@ -103,16 +105,22 @@ export async function syncIndependentBusinessTransactionFromTxRecord(
 
   if (businessType === "insurance") {
     if (!entry.insuranceProductId) return null;
+    // 保险 TxRecord 统一口径：accountId = 资金账户，toAccountId = 保险账户。
+    // 保险业务投影表（insurance_transactions）的 accountId 必须是保险账户、
+    // cashAccountId 是资金账户，不能按基金语义的 redeem/buy 方向去推。
+    const insuranceBusinessAccountId = entry.toAccountId ?? businessAccountId;
+    const insuranceCashAccountId = entry.toAccountId ? entry.accountId : cashAccountId;
+    const insuranceAction = entry.insuranceAction ?? (subtype === FundSubtype.buy ? "premium" : "refund");
     const row = await client.insuranceTransaction.upsert({
       where: { id: entry.id },
       create: {
         id: entry.id,
         householdId: entry.householdId,
-        accountId: businessAccountId,
-        cashAccountId,
+        accountId: insuranceBusinessAccountId,
+        cashAccountId: insuranceCashAccountId,
         cashEntryId,
         insuranceProductId: entry.insuranceProductId,
-        action: entry.insuranceAction ?? (subtype === FundSubtype.buy ? "premium" : "refund"),
+        action: insuranceAction,
         source: entry.source,
         entryOrigin: entry.entryOrigin,
         tradeDate: entry.date,
@@ -125,11 +133,11 @@ export async function syncIndependentBusinessTransactionFromTxRecord(
         deletedAt: entry.deletedAt,
       },
       update: {
-        accountId: businessAccountId,
-        cashAccountId,
+        accountId: insuranceBusinessAccountId,
+        cashAccountId: insuranceCashAccountId,
         cashEntryId,
         insuranceProductId: entry.insuranceProductId,
-        action: entry.insuranceAction ?? (subtype === FundSubtype.buy ? "premium" : "refund"),
+        action: insuranceAction,
         source: entry.source,
         entryOrigin: entry.entryOrigin,
         tradeDate: entry.date,
@@ -310,6 +318,22 @@ export async function syncIndependentBusinessTransactionFromTxRecord(
     // 债券走独立交易表（bond_transactions）：无份额/净值。买入行即存单，
     // 条款快照与 sourceBondTransactionId 由债券录入路径写入；这里只同步共享字段，
     // update 不触碰条款列，避免通用编辑抹掉存单快照。
+    //
+    // 逆回购的资金腿自 2026-12 起按「本金 + 手续费」出账，但存单本金仍是 grossAmount，
+    // 不能直接拿 |TxRecord.amount| 当本金。老数据的资金腿只含本金（金额 == 现有本金），
+    // 先认这一种情况，避免把手续费从本金里再扣一次。
+    const existingBondRow = await client.bondTransaction.findUnique({
+      where: { id: entry.id },
+      select: { instrumentKind: true, grossAmount: true },
+    });
+    const existingBondGross = Math.abs(toNumber(existingBondRow?.grossAmount));
+    // 债券分录的手续费落在 bondFee；fundFee 只作老行兜底。
+    const existingBondFee = Math.max(0, toNumber(entry.bondFee ?? entry.fundFee));
+    const bondGrossAmount =
+      existingBondRow?.instrumentKind === "repo" &&
+      !(existingBondGross > 0 && Math.abs(absAmount - existingBondGross) <= 0.005)
+        ? Math.max(0, Number((absAmount - existingBondFee).toFixed(2)))
+        : absAmount;
     const row = await client.bondTransaction.upsert({
       where: { id: entry.id },
       create: {
@@ -326,7 +350,7 @@ export async function syncIndependentBusinessTransactionFromTxRecord(
         tradeDate: entry.date,
         confirmDate: entry.bondConfirmDate,
         arrivalDate: entry.bondArrivalDate,
-        grossAmount: absAmount,
+        grossAmount: bondGrossAmount,
         arrivalAmount,
         interest: entry.bondInterest,
         fee: entry.bondFee,
@@ -347,7 +371,7 @@ export async function syncIndependentBusinessTransactionFromTxRecord(
         tradeDate: entry.date,
         confirmDate: entry.bondConfirmDate,
         arrivalDate: entry.bondArrivalDate,
-        grossAmount: absAmount,
+        grossAmount: bondGrossAmount,
         arrivalAmount,
         interest: entry.bondInterest,
         fee: entry.bondFee,

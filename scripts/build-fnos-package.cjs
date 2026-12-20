@@ -5,6 +5,8 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { spawnSync } = require("node:child_process");
 
+const { readAppIdentity, displayNameFor } = require("./app-identity.cjs");
+
 const root = path.resolve(__dirname, "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const rawVersion = process.env.FNOS_PACKAGE_VERSION || pkg.version || "0.1.0";
@@ -49,7 +51,9 @@ const externalNode = process.env.FNOS_EXTERNAL_NODE === "1";
 // 2026-11-14 用户明确：显示名不得按变体加后缀（「（外部 Node.js）」这类）——bundled
 // 与 external-node 是同一个应用的两个包，不是两个软件，装哪个都应该只显示「MMH 记账」。
 // 变体信息只出现在 fpk 文件名与 desc 里。
-const displayName = "MMH 记账";
+// 2026-12-11 用户明确：所有渠道只取一个变量——正典是 package.json 的
+// mmhAppIdentity，构建脚本与软仓/fnDepot 数据都从它派生（见 scripts/app-identity.cjs）。
+const displayName = displayNameFor(readAppIdentity());
 // fnOS 包的默认服务端口。2026-11-14 用户裁定：默认沿用历史值 7777，与本产品其它
 // 渠道（Docker / 群晖 SPK / 桌面）一致，不为了某台机器上的一次端口占用就整体改默认值。
 // 冲突靠探测解决：全新安装从这个值开始找第一个空闲端口（被占则 +1，最多 20 次），
@@ -204,8 +208,8 @@ function normalizeFnosVersion(value) {
     .replace(/^refs\/tags\//, "")
     .replace(/^v(?=\d)/, "")
     .replace(/-fnos(?:$|[.-].*)?$/, "");
-  if (!/^0\.1\.\d+$/.test(normalized)) {
-    throw new Error(`FNOS_PACKAGE_VERSION must use 0.1.x format, got ${normalized}.`);
+  if (!/^\d+\.\d+\.\d+$/.test(normalized)) {
+    throw new Error(`FNOS_PACKAGE_VERSION must use x.y.z format, got ${normalized}.`);
   }
   return normalized;
 }
@@ -900,6 +904,19 @@ write(path.join(stageDir, "wizard", "config"), JSON.stringify([
         ],
         helpText: "保存后会重启 MMH 服务。端口会写入应用数据目录，后续更新会继续沿用，不会被包内默认值覆盖。默认值是 7777（与 Docker、Windows 桌面版一致）；若该端口已被占用，启动时会自动改用附近可用的端口，所以这里显示的不一定是当前在用的端口。",
       },
+      {
+        type: "radio",
+        field: "wizard_lan_bind",
+        label: "监听方式",
+        initValue: "keep",
+        options: [
+          { label: "保持当前设置", value: "keep" },
+          { label: "仅本机（127.0.0.1，兼容端口只对本机开放）", value: "loopback" },
+          { label: "所有网卡（0.0.0.0，MCP / API 客户端、局域网设备可访问）", value: "lan" },
+        ],
+        helpText:
+          "这里决定本地兼容端口的监听地址。MMH 的默认入口是飞牛统一网关 /app/mmh，本地兼容端口默认只监听 127.0.0.1。飞牛网关要求访问码/登录，MCP、API 客户端（Claude Desktop、Cursor、CodeBuddy 等）与局域网设备无法通过网关认证，需要让 MMH 监听 0.0.0.0 时选「所有网卡」，请确认已了解风险。选「保持当前设置」不会改动现有配置。保存后会重启 MMH 服务。",
+      },
       ...(externalNode ? [{
         type: "text",
         field: "wizard_node_bin",
@@ -1000,6 +1017,30 @@ EOF
         return 0
     fi
     echo ""
+}
+
+# 点分数字版本比较：version_lt A B 在 A < B 时返回 0。只用于升级前的
+# 「旧载荷是否早于某个口径变更」判断，不解析 1.0.0-beta 这类后缀。
+version_lt() {
+    local IFS=.
+    local -a left=($1) right=($2)
+    local i n x y
+    n=\${#left[@]}
+    [ \${#right[@]} -gt "$n" ] && n=\${#right[@]}
+    for ((i = 0; i < n; i += 1)); do
+        x="\${left[i]:-0}"
+        y="\${right[i]:-0}"
+        case "$x$y" in
+            *[!0-9]*) return 1 ;;
+        esac
+        if [ "$x" -lt "$y" ]; then
+            return 0
+        fi
+        if [ "$x" -gt "$y" ]; then
+            return 1
+        fi
+    done
+    return 1
 }
 
 resolve_runtime_paths() {
@@ -1451,7 +1492,7 @@ prepare_install_port() {
         if [ -n "$probe" ] && [ "$probe" != "$port" ]; then
             port="$probe"
             printf '%s\\n' "$port" > "$port_file"
-            echo "MMH: this install will use port $port instead (change it in App Center > MMH 记账 > Settings)" >&2
+            echo "MMH: this install will use port $port instead (change it in App Center > ${displayName} > Settings)" >&2
         fi
     fi
     printf '%s\\n' "$port"
@@ -1460,7 +1501,8 @@ prepare_install_port() {
 write_env_file() {
     local requested_port="$1"
     local requested_node_bin="\${2:-}"
-    local port pkgvar system_password session_secret node_max_old_space node_bin reg_url reg_token reg_disabled password_file session_secret_file port_file
+    local requested_lan_host="\${3:-}"
+    local port pkgvar system_password session_secret node_max_old_space node_bin reg_url reg_token reg_disabled password_file session_secret_file port_file env_lan_host lan_host inherit_file
     if [ -n "$requested_port" ]; then
         port="$(printf '%s' "$requested_port" | tr -d '[:space:]')"
     else
@@ -1479,6 +1521,22 @@ write_env_file() {
     reg_url="$(read_env_value MMH_REGISTRATION_API_URL 2>/dev/null || true)"
     reg_token="$(read_env_value MMH_REGISTRATION_API_TOKEN 2>/dev/null || true)"
     reg_disabled="$(read_env_value MMH_REGISTRATION_DISABLED 2>/dev/null || true)"
+    # 本地兼容端口的绑定地址：设置页显式选择优先，其次沿用已有环境，最后才是
+    # 审核要求的仅回环。这里是「改服务端口」的落盘入口，必须把这项一起写回去，
+    # 否则用户把监听方式设为所有网卡后只要改一次端口就会被静默退回 127.0.0.1。
+    env_lan_host="$(read_env_value MMH_LOCAL_TCP_HOST 2>/dev/null || true)"
+    lan_host="$(printf '%s' "\${requested_lan_host:-\${env_lan_host}}" | tr -d '[:space:]')"
+    inherit_file="\${pkgvar}/.lan-direct-inherit"
+    # 升级自 0.1.94 及更早：延续升级前一直开着的监听方式，不让审核改动
+    # 悄悄切断 MCP / API 客户端。标记由 upgrade_init 写入，用过即删。
+    if [ -z "$lan_host" ] && [ -f "$inherit_file" ]; then
+        lan_host="0.0.0.0"
+    fi
+    rm -f "$inherit_file"
+    case "$lan_host" in
+        0.0.0.0) lan_host="0.0.0.0" ;;
+        *) lan_host="127.0.0.1" ;;
+    esac
     password_file="\${pkgvar}/mmh-system-password.txt"
     session_secret_file="\${pkgvar}/mmh-session-secret.txt"
     port_file="\${pkgvar}/.port"
@@ -1495,6 +1553,7 @@ MMH_NODE_BIN=\${node_bin}
 MMH_REGISTRATION_API_URL=\${reg_url}
 MMH_REGISTRATION_API_TOKEN=\${reg_token}
 MMH_REGISTRATION_DISABLED=\${reg_disabled}
+MMH_LOCAL_TCP_HOST=\${lan_host}
 EOF
     chmod 600 "\${pkgvar}/mmh.env" 2>/dev/null || true
     printf '%s\\n' "$port" > "$port_file"
@@ -1736,7 +1795,7 @@ generate_session_secret () {
 }
 
 ensure_runtime_settings () {
-  local env_port env_password system_password env_session_secret session_secret env_password_reset_secret password_reset_secret env_node_max_old_space node_max_old_space env_node_bin node_bin env_reg_url env_reg_token env_reg_disabled reg_url reg_token reg_disabled
+  local env_port env_password system_password env_session_secret session_secret env_password_reset_secret password_reset_secret env_node_max_old_space node_max_old_space env_node_bin node_bin env_reg_url env_reg_token env_reg_disabled reg_url reg_token reg_disabled env_local_tcp_host local_tcp_host
   mkdir -p "$DATA_DEST" "$DATA_ROOT"
 
   env_port="$(read_env_value PORT 2>/dev/null || true)"
@@ -1815,6 +1874,25 @@ ensure_runtime_settings () {
   [ -n "$reg_token" ] && export MMH_REGISTRATION_API_TOKEN="$reg_token"
   [ -n "$reg_disabled" ] && export MMH_REGISTRATION_DISABLED="$reg_disabled"
 
+  # 本地兼容端口绑定地址：默认仅回环（飞牛审核要求统一网关应用不得对外监听
+  # 端口），设置页把「监听方式」设为所有网卡后持久化成 0.0.0.0。这个函数每次 start 都会
+  # 重写 mmh.env，所以必须在这里读回并原样写回，否则用户写进 env 的开关会在
+  # 重启时被抹掉。
+  env_local_tcp_host="$(read_env_value MMH_LOCAL_TCP_HOST 2>/dev/null || true)"
+  local_tcp_host="\${MMH_LOCAL_TCP_HOST:-\${env_local_tcp_host}}"
+  # upgrade_init 留下的「沿用直连」标记：正常情况 upgrade_callback 已经把它写进
+  # mmh.env 并删掉标记，这里只是回调没跑到时的兜底。
+  if [ -z "$local_tcp_host" ] && [ -f "$DATA_ROOT/.lan-direct-inherit" ]; then
+    local_tcp_host="0.0.0.0"
+    rm -f "$DATA_ROOT/.lan-direct-inherit"
+  fi
+  local_tcp_host="\${local_tcp_host:-127.0.0.1}"
+  case "$local_tcp_host" in
+    0.0.0.0) local_tcp_host="0.0.0.0" ;;
+    *) local_tcp_host="127.0.0.1" ;;
+  esac
+  export MMH_LOCAL_TCP_HOST="$local_tcp_host"
+
   cat > "$ENV_FILE" <<EOF
 PORT=\${PORT}
 TZ=Asia/Shanghai
@@ -1826,6 +1904,7 @@ MMH_REGISTRATION_API_URL=\${reg_url}
 MMH_REGISTRATION_API_TOKEN=\${reg_token}
 MMH_REGISTRATION_DISABLED=\${reg_disabled}
 PASSWORD_RESET_SECRET=\${password_reset_secret}
+MMH_LOCAL_TCP_HOST=\${local_tcp_host}
 EOF
   chmod 600 "$ENV_FILE" 2>/dev/null || true
   printf '%s\\n' "$MMH_SYSTEM_PASSWORD" > "$SYSTEM_PASSWORD_FILE"
@@ -2073,8 +2152,8 @@ ${externalNodeStartup}
     export MMH_LOCAL_TCP_PORT="\${MMH_LOCAL_TCP_PORT:-\${PORT:-${fnosDefaultPort}}}"
     # fnOS app-center review (v0.1.94 rejection): a unified-gateway app must not
     # bind a TCP port on all interfaces. Default the compatibility port to
-    # loopback only; MMH_LOCAL_TCP_HOST=0.0.0.0 is the explicit opt-in for
-    # legacy direct LAN access.
+    # loopback only; the App Center settings page ("监听方式") or an explicit
+    # MMH_LOCAL_TCP_HOST=0.0.0.0 opt-in restores LAN access for MCP/API clients.
     export MMH_LOCAL_TCP_HOST="\${MMH_LOCAL_TCP_HOST:-127.0.0.1}"
     # The fnOS build bakes Next's basePath to /app/mmh; the launcher reads this
     # to inject the prefix on the local TCP compatibility port (LAN/Android
@@ -2268,6 +2347,15 @@ fi
 LOG_TARGET="\${TRIM_TEMP_LOGFILE:-/dev/null}"
 NEW_PORT="$(printf '%s' "\${wizard_port:-}" | tr -d '[:space:]')"
 NEW_NODE_BIN="$(printf '%s' "\${wizard_node_bin:-}" | tr -d '[:space:]')"
+# 监听方式：keep 表示不动已有配置（app 设置页每次打开都回填 keep，不能
+# 把它当成「仅本机」），loopback / lan 才是显式选择。
+NEW_LAN_BIND="$(printf '%s' "\${wizard_lan_bind:-}" | tr -d '[:space:]')"
+NEW_LAN_HOST=""
+case "$NEW_LAN_BIND" in
+    lan) NEW_LAN_HOST="0.0.0.0" ;;
+    loopback) NEW_LAN_HOST="127.0.0.1" ;;
+    *) NEW_LAN_HOST="" ;;
+esac
 ${externalNode ? '[ -n "$NEW_PORT" ] || NEW_PORT="$(read_env_value PORT 2>/dev/null || true)"' : '[ -n "$NEW_PORT" ] || exit 0'}
 
 case "$NEW_PORT" in
@@ -2282,10 +2370,39 @@ if [ "$NEW_PORT" -lt 1000 ] || [ "$NEW_PORT" -gt 65535 ]; then
 fi
 
 "$SCRIPT_DIR/main" stop >/dev/null 2>&1 || true
-write_env_file "$NEW_PORT" "${externalNode ? '$NEW_NODE_BIN' : ''}" >/dev/null
+write_env_file "$NEW_PORT" "${externalNode ? '$NEW_NODE_BIN' : ''}" "$NEW_LAN_HOST" >/dev/null
 "$SCRIPT_DIR/main" start
 
 exit 0
+`;
+
+// 0.1.95 起兼容端口默认只绑回环（飞牛审核要求）。0.1.94 及更早的安装默认对
+// 局域网开放，升级不该悄悄切断既有客户端（MCP / API / 手机）。upgrade_init 在
+// 新 payload 铺开之前运行，这时读到的载荷版本还是旧的；据此记一个「沿用直连」
+// 标记，由 upgrade_callback 的 write_env_file 写进 mmh.env。全新安装和
+// 0.1.95+ 的安装都不会命中，审核看到的默认行为仍是仅回环。
+const lanDirectInheritLifecycle = `
+record_lan_direct_inherit() {
+    local old_version="" manifest
+    [ -f "$data_root/data/mmh.db" ] || return 0
+    if [ -f "$data_root/mmh.env" ] && grep -q '^MMH_LOCAL_TCP_HOST=' "$data_root/mmh.env" 2>/dev/null; then
+        return 0
+    fi
+    if command -v payload_version_of >/dev/null 2>&1; then
+        old_version="$(payload_version_of 2>/dev/null || true)"
+    fi
+    if [ -z "$old_version" ]; then
+        manifest="$(resolve_app_dest 2>/dev/null || true)/manifest"
+        if [ -f "$manifest" ]; then
+            old_version="$(sed -n 's/^version=//p' "$manifest" | head -n 1 | tr -d '[:space:]')"
+        fi
+    fi
+    if [ -n "$old_version" ] && command -v version_lt >/dev/null 2>&1 && version_lt "$old_version" "0.1.95"; then
+        : > "$data_root/.lan-direct-inherit" 2>/dev/null || true
+        echo "MMH: upgrading from $old_version keeps the LAN-direct compatibility port (0.0.0.0); change it in App Center > ${displayName} > Settings." >&2
+    fi
+}
+record_lan_direct_inherit
 `;
 
 const backupLifecycle = (reason) => `#!/bin/bash
@@ -2325,7 +2442,7 @@ data_root="$(resolve_data_root 2>/dev/null || true)"
 [ -n "$data_root" ] || exit 0
 [ -d "$data_root" ] || exit 0
 [ -f "$data_root/data/mmh.db" ] || exit 0
-
+${reason === "upgrade" ? lanDirectInheritLifecycle : ""}
 parent_dir="$(dirname "$data_root")"
 backup_root=""
 if command -v ensure_out_of_tree_backup_root >/dev/null 2>&1; then
@@ -3792,6 +3909,56 @@ const MIGRATIONS = [
       db.exec(\`CREATE INDEX IF NOT EXISTS "AiIngestEvidence_verdict_idx" ON "AiIngestEvidence"("verdict")\`);
     },
   },
+  {
+    // 2026-12-11 场内基金（ETF/LOF/封闭式/REITs）：四张 exchange_fund_* 新表由
+    // native-init.sql 的「只建缺失表」机制自动创建，这里只补存量库 entry_business_links
+    // 上的关联列。与 prisma/migrations/20261211_add_exchange_fund 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261211_add_exchange_fund",
+    description: "Add EntryBusinessLink.exchangeFundTransactionId for exchange-traded fund transactions",
+    apply(db) {
+      if (!tableExists(db, "entry_business_links")) return;
+      addColumnIfMissing(db, "entry_business_links", "exchangeFundTransactionId", "TEXT");
+      db.exec('CREATE INDEX IF NOT EXISTS "entry_business_links_exchangeFundTransactionId_idx" ON "entry_business_links"("exchangeFundTransactionId")');
+    },
+  },
+  {
+    // 2026-12-16 券 / 包收入腿（source=voucher）归属从到达账户改为资金流出账户：
+    // 收入报表 / 全部收支按 accountId 归户，券包算作付款账户的收入。以
+    // voucherSourceEntryId 指向的主交易为准，只更新归属不同的行（幂等）。
+    // 与 prisma/migrations/20261216_voucher_account_outflow 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261216_voucher_account_outflow",
+    description: "Re-attribute source=voucher income legs to the outflow (funding) account",
+    apply(db) {
+      if (!tableExists(db, "transactions")) return;
+      if (!columnExists(db, "transactions", "voucherSourceEntryId")) return;
+      db.exec("UPDATE transactions SET accountId = (SELECT m.accountId FROM transactions m WHERE m.id = transactions.voucherSourceEntryId), accountName = (SELECT m.accountName FROM transactions m WHERE m.id = transactions.voucherSourceEntryId) WHERE source = 'voucher' AND voucherSourceEntryId IS NOT NULL AND EXISTS (SELECT 1 FROM transactions m WHERE m.id = transactions.voucherSourceEntryId AND (transactions.accountId IS NOT m.accountId OR transactions.accountName IS NOT m.accountName))");
+    },
+  },
+  {
+    // 入账日期（postedAt）落库兜底（2026-12-16 用户裁定）：未填 postedAt 的历史行回填为
+    // 交易日期 date（写库侧已统一保证 postedAt 缺失时按 date 落库；幂等）。
+    // 与 prisma/migrations/20261216_backfill_posted_at 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261216_backfill_posted_at",
+    description: "Backfill transactions.postedAt from date where postedAt is null",
+    apply(db) {
+      if (!tableExists(db, "transactions")) return;
+      if (!columnExists(db, "transactions", "postedAt") || !columnExists(db, "transactions", "date")) return;
+      db.exec("UPDATE transactions SET postedAt = date WHERE postedAt IS NULL AND date IS NOT NULL");
+    },
+  },
+  {
+    // 2026-12-18 信用卡额度变更记录：按生效日期记录历次额度调整，存量额度回填为
+    // 1900-01-01 基线。与 prisma/migrations/20261218_add_credit_card_credit_limit 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261218_add_credit_card_credit_limit",
+    description: "Add CreditCardCreditLimit history table and backfill baseline rows",
+    apply(db) {
+      createCreditCardCreditLimitTable(db);
+    },
+  },
 ];
 
 // 到期日「周年 − 1 天」→ 周年；返回 null 表示不是旧口径。
@@ -4000,6 +4167,17 @@ function createCreditCardBillingDayTable(db) {
   addColumnIfMissing(db, "CreditCardBillingDay", "updatedAt", "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'");
   if (!tableExists(db, "Account")) return;
   db.exec("INSERT OR IGNORE INTO \\\"CreditCardBillingDay\\\" (\\\"id\\\", \\\"accountId\\\", \\\"effectiveDate\\\", \\\"billingDay\\\") SELECT 'ccbd_' || \\\"id\\\" || '_19000101', \\\"id\\\", '1900-01-01 00:00:00', \\\"billingDay\\\" FROM \\\"Account\\\" WHERE \\\"kind\\\" = 'bank_credit' AND \\\"billingDay\\\" IS NOT NULL");
+}
+
+function createCreditCardCreditLimitTable(db) {
+  db.exec([
+    "CREATE TABLE IF NOT EXISTS \\\"CreditCardCreditLimit\\\" (\\\"id\\\" TEXT NOT NULL PRIMARY KEY, \\\"accountId\\\" TEXT NOT NULL, \\\"effectiveDate\\\" DATETIME NOT NULL, \\\"creditLimit\\\" DECIMAL, \\\"createdAt\\\" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, \\\"updatedAt\\\" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT \\\"CreditCardCreditLimit_accountId_fkey\\\" FOREIGN KEY (\\\"accountId\\\") REFERENCES \\\"Account\\\"(\\\"id\\\") ON DELETE CASCADE ON UPDATE CASCADE)",
+    "CREATE INDEX IF NOT EXISTS \\\"CreditCardCreditLimit_accountId_idx\\\" ON \\\"CreditCardCreditLimit\\\"(\\\"accountId\\\")",
+    "CREATE UNIQUE INDEX IF NOT EXISTS \\\"CreditCardCreditLimit_accountId_effectiveDate_key\\\" ON \\\"CreditCardCreditLimit\\\"(\\\"accountId\\\", \\\"effectiveDate\\\")",
+  ].join(";"));
+  addColumnIfMissing(db, "CreditCardCreditLimit", "updatedAt", "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'");
+  if (!tableExists(db, "Account")) return;
+  db.exec("INSERT OR IGNORE INTO \\\"CreditCardCreditLimit\\\" (\\\"id\\\", \\\"accountId\\\", \\\"effectiveDate\\\", \\\"creditLimit\\\") SELECT 'cccl_' || \\\"id\\\" || '_19000101', \\\"id\\\", '1900-01-01 00:00:00', \\\"creditLimit\\\" FROM \\\"Account\\\" WHERE \\\"kind\\\" = 'bank_credit' AND \\\"creditLimit\\\" IS NOT NULL");
 }
 
 function splitSqlStatements(sql) {

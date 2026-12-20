@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/prisma";
 import { z } from "zod";
 import { FundCashFlowKind, FundSubtype } from "@prisma/client";
-import { toNumber } from "@/lib/date-utils";
+import { parseDateTimeInputToUtc, resolvePostedAtUtc, toNumber } from "@/lib/date-utils";
 import { createPlainLedgerEntry, resolvePlainStatementMonth } from "@/lib/server/ledger-entry-create";
 import { getFundProfile } from "@/lib/fund/fundProfile";
 import { recalcFundPositions } from "@/lib/fund/recalcPosition";
@@ -566,18 +566,15 @@ export async function POST(req: NextRequest) {
       }
 
       const rawDate = item.date?.trim();
-      const date = rawDate
-        ? new Date(rawDate.replace(/\//g, "-"))
-        : new Date();
-
+      const parsedDate = rawDate ? parseDateTimeInputToUtc(rawDate.replace(/\//g, "-")) : null;
       const rawPostedAt = item.postedAt?.trim();
-      const postedAt = item.type === "expense" || item.type === "income"
-        ? (rawPostedAt ? new Date(rawPostedAt.replace(/\//g, "-")) : new Date(date))
-        : null;
-      if (Number.isNaN(date.getTime()) || (postedAt && Number.isNaN(postedAt.getTime()))) {
+      const parsedPostedAt = rawPostedAt ? parseDateTimeInputToUtc(rawPostedAt.replace(/\//g, "-")) : null;
+      if ((rawDate && !parsedDate) || (rawPostedAt && !parsedPostedAt)) {
         errors.push({ index: i, rawText: item.rawText.slice(0, 60), error: "日期格式无效，无法导入" });
         continue;
       }
+      const date = parsedDate ?? new Date();
+      const postedAt = resolvePostedAtUtc(date, parsedPostedAt);
 
       const normalizedCounterparty = inferCounterparty(item);
       const normalizedInstitution = item.institution?.trim() || normalizedCounterparty;
@@ -649,6 +646,7 @@ export async function POST(req: NextRequest) {
           householdId,
           type: "transfer",
           date,
+          postedAt,
           amount: -entryAmount,
           account: from,
           toAccount: to,
@@ -694,6 +692,7 @@ export async function POST(req: NextRequest) {
               type: "investment" as any,
               status: "posted",
               date,
+              postedAt,
               amount: -entryAmount,
               accountId: single.id,
               accountName: single.name,
@@ -720,6 +719,7 @@ export async function POST(req: NextRequest) {
               type: "investment" as any,
               status: "posted",
               date,
+              postedAt,
               amount: -entryAmount,
               accountId: from.id,
               accountName: from.name,

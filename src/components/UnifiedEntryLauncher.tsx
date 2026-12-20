@@ -7,6 +7,8 @@ import { useI18n } from "@/lib/i18n";
 import { MMH_BASE_PATH, withBasePath } from "@/lib/base-path";
 import { openMetalExtract } from "@/lib/client/metal-extract-event";
 import { selectedStockForAccount } from "@/lib/client/stock-selection";
+import { selectedInsurancePolicyForAccount } from "@/lib/client/insurance-selection";
+import { getLiabilitySelectionSnapshot } from "@/lib/client/liability-selection";
 import type { LoanTypeValue } from "@/lib/loan-type";
 
 type EntryKind =
@@ -23,6 +25,11 @@ type EntryKind =
   | "stock-transfer"
   | "stock-dividend"
   | "stock-repo"
+  | "exchange-fund"
+  | "exchange-fund-sell"
+  | "exchange-fund-dividend"
+  | "exchange-fund-split"
+  | "exchange-fund-merge"
   | "property"
   | "property-improvement"
   | "property-sell"
@@ -69,6 +76,9 @@ type Props = {
     defaultStockAccountId?: string;
     defaultStockCashAccountId?: string;
     defaultStockTransferFromAccountId?: string;
+    /** 场内基金（ETF/LOF/封闭式/REITs）账户与资金账户。 */
+    defaultExchangeFundAccountId?: string;
+    defaultExchangeFundCashAccountId?: string;
     defaultPropertyAccountId?: string;
     defaultMetalAccountId?: string;
     defaultWealthAccountId?: string;
@@ -261,6 +271,31 @@ function dispatchEntryAction(
     // StockHoldingsPanel 维持）时，点它直接弹出**逆回购记账窗**，而不是买入
     // （2026-11-12 用户：「如果在股票逆回购，点击胶囊按钮，就出现逆回购记一笔的界面」）。
     // 其他情况仍是原来的买入。
+    case "exchange-fund":
+    case "exchange-fund-sell":
+    case "exchange-fund-dividend":
+    case "exchange-fund-split":
+    case "exchange-fund-merge": {
+      const action = kind === "exchange-fund-sell"
+        ? "sell"
+        : kind === "exchange-fund-dividend"
+          ? "dividend"
+          : kind === "exchange-fund-split"
+            ? "split_share"
+            : kind === "exchange-fund-merge"
+              ? "merge_share"
+              : "buy";
+      // 具体基金由用户在弹窗里按代码选；视图内选中的那只由 ExchangeFundShell 自己带进 detail。
+      window.dispatchEvent(new CustomEvent("mmh:exchange-fund:create", {
+        detail: {
+          requestId,
+          defaultAction: action,
+          defaultAccountId: context?.defaultExchangeFundAccountId ?? context?.defaultInvestmentAccountId ?? "",
+          defaultCashAccountId: context?.defaultExchangeFundCashAccountId ?? context?.defaultCashAccountId ?? "",
+        },
+      }));
+      return;
+    }
     case "stock": {
       const onRepoLots = new URLSearchParams(window.location.search).get("stockTab") === "repo";
       const stockAccountId = context?.defaultStockAccountId ?? context?.defaultInvestmentAccountId ?? "";
@@ -447,44 +482,66 @@ function dispatchEntryAction(
         }),
       );
       return;
-    case "insurance":
+    case "insurance": {
+      const insuranceAccountId =
+        context?.defaultInsuranceAccountId ?? context?.defaultAccountId ?? "";
+      const pickedPolicy = selectedInsurancePolicyForAccount(insuranceAccountId);
       window.dispatchEvent(
         new CustomEvent("mmh:insurance:create", {
           detail: {
             requestId,
             defaultCashAccountId: context?.defaultCashAccountId ?? context?.defaultAccountId ?? "",
-            defaultInsuranceAccountId: context?.defaultInsuranceAccountId ?? context?.defaultAccountId ?? "",
+            defaultInsuranceAccountId: insuranceAccountId,
+            defaultInsuranceProductId: pickedPolicy?.productId ?? undefined,
           },
         }),
       );
       return;
-    case "settlement":
+    }
+    case "settlement": {
+      // 往来款视图本地切换后 RSC props 停在旧行，快照存在时以快照为准。
+      const liabSelection = getLiabilitySelectionSnapshot();
       window.dispatchEvent(
         new CustomEvent("mmh:settlement:create", {
           detail: {
             requestId,
-            defaultLiabilityAccountId: context?.defaultLiabilityAccountId ?? "",
-            defaultLiabilityInstitutionId: context?.defaultLiabilityInstitutionId ?? "",
+            defaultLiabilityAccountId: liabSelection
+              ? liabSelection.defaultLiabilityAccountId
+              : context?.defaultLiabilityAccountId ?? "",
+            defaultLiabilityInstitutionId: liabSelection
+              ? liabSelection.defaultLiabilityInstitutionId
+              : context?.defaultLiabilityInstitutionId ?? "",
             defaultCashAccountId: context?.defaultCashAccountId ?? context?.defaultAccountId ?? "",
           },
         }),
       );
       return;
-    case "loan":
+    }
+    case "loan": {
+      const liabSelection = getLiabilitySelectionSnapshot();
+      // 还款/提前还款的 loanType 语义是「当前选中行的贷款类型」，本地切换后
+      // 菜单项携带的旧值失效；显式选房贷/抵押贷/消费贷（无 mode）不受影响。
+      const effectiveLoanType =
+        loanMode && liabSelection?.loanType ? liabSelection.loanType : loanType;
       window.dispatchEvent(
         new CustomEvent("mmh:loan:create", {
           detail: {
             requestId,
             ...(loanMode
-              ? { mode: loanMode, ...(loanType ? { loanType } : {}) }
-              : { loanType: loanType ?? "consumer" }),
-            defaultLiabilityAccountId: context?.defaultLiabilityAccountId ?? "",
-            defaultLiabilityInstitutionId: context?.defaultLiabilityInstitutionId ?? "",
+              ? { mode: loanMode, ...(effectiveLoanType ? { loanType: effectiveLoanType } : {}) }
+              : { loanType: effectiveLoanType ?? "consumer" }),
+            defaultLiabilityAccountId: liabSelection
+              ? liabSelection.defaultLiabilityAccountId
+              : context?.defaultLiabilityAccountId ?? "",
+            defaultLiabilityInstitutionId: liabSelection
+              ? liabSelection.defaultLiabilityInstitutionId
+              : context?.defaultLiabilityInstitutionId ?? "",
             defaultCashAccountId: context?.defaultCashAccountId ?? context?.defaultAccountId ?? "",
           },
         }),
       );
       return;
+    }
     case "regular-task":
       if (currentRoutePath() === "/regular-invest") {
         window.dispatchEvent(
@@ -517,10 +574,50 @@ export function UnifiedEntryLauncher({ defaultAction, actions, className, hideDe
   const menuRef = useRef<HTMLDivElement>(null);
   const { t } = useI18n();
 
+  // 默认动作可以指向二级子项（如场内基金页把 defaultAction 传成 "exchange-fund"，
+  // 而 "exchange-fund" 现在是「基金 ▸ 场内基金」这一项）：此时主按钮落到它所在的
+  // 一级分组上，点击时仍派发子项的 key，标签也显示子项文案，避免误开别的记账窗。
+  const defaultChild = useMemo(() => {
+    if (actions.some((item) => item.key === defaultAction)) return null;
+    for (const item of actions) {
+      const child = item.children?.find((entry) => entry.key === defaultAction && !entry.disabled);
+      if (child) return child;
+    }
+    return null;
+  }, [actions, defaultAction]);
+
   const defaultItem = useMemo(
-    () => actions.find((item) => item.key === defaultAction && !item.disabled) ?? actions.find((item) => !item.disabled),
-    [actions, defaultAction],
+    () =>
+      defaultChild
+        ? actions.find((item) => item.children?.includes(defaultChild)) ?? null
+        : actions.find((item) => item.key === defaultAction && !item.disabled) ?? actions.find((item) => !item.disabled),
+    [actions, defaultAction, defaultChild],
   );
+
+  // 主按钮真正派发的动作：默认动作是二级子项时用子项，否则就是一级项本身。
+  const primaryAction = defaultChild ?? defaultItem;
+
+  // 往来款视图本地切换后 defaultItem / item.loanType 停在旧行（RSC props 不随本地选中
+  // 重渲染）。主按钮是「默认动作」，点击时按快照在 loan/settlement 间切换；贷款组行 /
+  // 主按钮的 loanType 语义是「当前选中行的贷款类型」，也跟随快照。菜单里显式选
+  // 房贷/抵押贷/消费贷的子项不走这里，仍尊重用户的显式选择。
+  function resolveLauncherItemForClick(item: EntryAction): EntryAction {
+    const snap = getLiabilitySelectionSnapshot();
+    if (!snap) return item;
+    if ((item.key === "loan" && !snap.isLoan) || (item.key === "settlement" && snap.isLoan)) {
+      const alt = actions.find((a) => a.key === (snap.isLoan ? "loan" : "settlement") && !a.disabled);
+      if (alt) return alt;
+    }
+    return item;
+  }
+
+  function launcherLoanTypeForClick(item: EntryAction): LoanType | undefined {
+    const snap = getLiabilitySelectionSnapshot();
+    if (item.key === "loan" && snap?.isLoan && snap.loanType && (item.mode || item.children?.length)) {
+      return snap.loanType;
+    }
+    return item.loanType;
+  }
 
   const openSubmenuAction = useMemo(
     () => actions.find((item) => item.key === openSubmenuKey && item.children && item.children.length > 0) ?? null,
@@ -642,24 +739,25 @@ export function UnifiedEntryLauncher({ defaultAction, actions, className, hideDe
         <button
           type="button"
           data-entry-launcher-primary
-          data-entry-launcher-primary-action={defaultItem?.key ?? ""}
+          data-entry-launcher-primary-action={primaryAction?.key ?? ""}
           onClick={() => {
             setMenuOpen(false);
-            if (defaultItem) {
+            if (primaryAction) {
+              const clickItem = resolveLauncherItemForClick(primaryAction);
               dispatchEntryAction(
-                defaultItem.key,
+                clickItem.key,
                 context,
-                defaultItem.loanType,
-                defaultItem.mode,
-                defaultItem.productType,
+                launcherLoanTypeForClick(clickItem),
+                clickItem.mode,
+                clickItem.productType,
               );
             }
           }}
-          disabled={!defaultItem}
+          disabled={!primaryAction}
           className="inline-flex items-center gap-1.5 bg-transparent px-3 text-sm font-medium hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Plus className="h-4 w-4" />
-          {defaultItem?.label ?? t("txForm.record")}
+          {primaryAction?.label ?? t("txForm.record")}
         </button>
         <div className="my-1 w-px shrink-0 bg-white/35" aria-hidden="true" />
         <button
@@ -708,7 +806,7 @@ export function UnifiedEntryLauncher({ defaultAction, actions, className, hideDe
                               dispatchEntryAction(
                                 item.key,
                                 context,
-                                item.loanType,
+                                launcherLoanTypeForClick(item),
                                 item.mode,
                                 item.productType,
                               );

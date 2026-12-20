@@ -21,11 +21,14 @@ function iso(value: Date | string | null | undefined) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
 }
 
-function linkSummary(rows: Array<{
-  businessType: string;
-  cashEntryId?: string | null;
-  CashEntry?: { id: string; deletedAt?: Date | null } | null;
-}>) {
+function linkSummary(
+  rows: Array<{
+    businessType: string;
+    cashEntryId?: string | null;
+    CashEntry?: { id: string; deletedAt?: Date | null } | null;
+  }>,
+  instrumentKind?: string | null,
+) {
   const validRows = rows.filter((row) => {
     if (!("cashEntryId" in row)) return true;
     if (!row.cashEntryId) return false;
@@ -33,7 +36,11 @@ function linkSummary(rows: Array<{
   });
   return {
     businessLinkCount: validRows.length,
-    businessLinkLabels: Array.from(new Set(validRows.map((row) => entryBusinessTypeLabel(row.businessType)))),
+    // 债券表里的逆回购（instrumentKind="repo"）必须按「逆回购」称呼，不能写「债券交易」
+    // （entryBusinessTypeLabel 的既有口径）。
+    businessLinkLabels: Array.from(
+      new Set(validRows.map((row) => entryBusinessTypeLabel(row.businessType, instrumentKind ?? null))),
+    ),
   };
 }
 
@@ -78,7 +85,7 @@ export async function loadInsuranceTransactionDetailLike(params: {
 
   return rows.map((row) => {
     const action = row.action || "premium";
-    const isRefund = action === "refund";
+    const isCashIn = action === "refund" || action === "dividend" || action === "maturity";
     const amount = Math.abs(toNumber(row.amount));
     const cashAccountName = row.CashAccount?.name ?? "";
     const businessAccountName = row.Account?.name ?? "";
@@ -90,16 +97,16 @@ export async function loadInsuranceTransactionDetailLike(params: {
       postedAt: ymd(row.postedAt),
       createdAt: iso(row.createdAt),
       fundArrivalDate: ymd(row.arrivalDate),
-      amount: isRefund ? amount : -amount,
+      amount: isCashIn ? amount : -amount,
       type: "investment",
       source: "insurance",
-      accountId: isRefund ? row.accountId : row.cashAccountId,
-      accountName: isRefund ? businessAccountName : cashAccountName,
-      accountInstitutionName: isRefund ? row.Account.Institution?.shortName ?? row.Account.Institution?.name ?? "" : row.CashAccount?.Institution?.shortName ?? row.CashAccount?.Institution?.name ?? "",
-      toAccountId: isRefund ? row.cashAccountId : row.accountId,
-      toAccountName: isRefund ? cashAccountName : businessAccountName,
-      toAccountInstitutionName: isRefund ? row.CashAccount?.Institution?.shortName ?? row.CashAccount?.Institution?.name ?? "" : row.Account.Institution?.shortName ?? row.Account.Institution?.name ?? "",
-      fundSubtype: isRefund ? FundSubtype.redeem : FundSubtype.buy,
+      accountId: isCashIn ? row.accountId : row.cashAccountId,
+      accountName: isCashIn ? businessAccountName : cashAccountName,
+      accountInstitutionName: isCashIn ? row.Account.Institution?.shortName ?? row.Account.Institution?.name ?? "" : row.CashAccount?.Institution?.shortName ?? row.CashAccount?.Institution?.name ?? "",
+      toAccountId: isCashIn ? row.cashAccountId : row.accountId,
+      toAccountName: isCashIn ? cashAccountName : businessAccountName,
+      toAccountInstitutionName: isCashIn ? row.CashAccount?.Institution?.shortName ?? row.CashAccount?.Institution?.name ?? "" : row.Account.Institution?.shortName ?? row.Account.Institution?.name ?? "",
+      fundSubtype: isCashIn ? FundSubtype.redeem : FundSubtype.buy,
       fundProductType: null,
       fundName: row.InsuranceProduct?.name ?? "",
       insuranceProductName: row.InsuranceProduct?.name ?? "",
@@ -503,7 +510,7 @@ export async function loadBondTransactionEntryLike(params: {
         realizedProfit: isCashIn ? profit : null,
         source: row.source,
         note: row.note,
-        ...linkSummary(row.EntryBusinessLink),
+        ...linkSummary(row.EntryBusinessLink, row.instrumentKind),
       };
     })
     .sort((a, b) => {

@@ -13,6 +13,7 @@ import { TransactionFormModal } from "@/components/TransactionFormModal";
 import { MobileTransactionForm } from "@/components/mobile/MobileTransactionForm";
 import { InvestmentFormModal } from "@/components/InvestmentFormModal";
 import { StockTransactionFormModal } from "@/components/StockTransactionFormModal";
+import { ExchangeFundEntryHost } from "@/components/ExchangeFundEntryHost";
 import { PropertyFormModal } from "@/components/PropertyFormModal";
 import { WealthFormModal } from "@/components/WealthFormModal";
 import { BondFormModal } from "@/components/BondFormModal";
@@ -38,6 +39,7 @@ import type { BondShellEntry } from "@/components/BondShell";
  */
 const FundShell = nextDynamic(() => import("@/components/FundShell").then((m) => m.FundShell));
 const StockHoldingsPanel = nextDynamic(() => import("@/components/StockHoldingsPanel").then((m) => m.StockHoldingsPanel));
+const ExchangeFundShell = nextDynamic(() => import("@/components/ExchangeFundShell").then((m) => m.ExchangeFundShell));
 const PropertyShell = nextDynamic(() => import("@/components/PropertyShell").then((m) => m.PropertyShell));
 const LiabilityShell = nextDynamic(() => import("@/components/LiabilityShell").then((m) => m.LiabilityShell));
 const BondShell = nextDynamic(() => import("@/components/BondShell").then((m) => m.BondShell));
@@ -56,6 +58,7 @@ import { computeDepositCashValueByAccount } from "@/lib/server/deposit-lot-balan
 import { computeDepositNonCertificateBalances, getMaintainedAccountBalances } from "@/lib/server/account-balance";
 import { resolveStockFundingAccount } from "@/lib/server/brokerage-cash-account";
 import { computeLiabilityDisplaySummary } from "@/lib/server/liability-display-summary";
+import { loadLiabilityDbChain, type LiabilityDbChain } from "@/lib/server/liability-db-chain";
 import {
   applyLiabilityRowEntryMetrics,
   buildLiabilityDetailEntriesViewData,
@@ -92,13 +95,15 @@ import { systemCategoryLabel } from "@/lib/system-category-labels";
 import { repoCategoryLabel } from "@/lib/bond-entry-display";
 import { compareCategoryOrder, sortCategorySources } from "@/components/categorySmartSelect";
 import { computeInsuranceAccountDisplayBalances } from "@/lib/insurance/balance";
-import { insuranceCashValueDelta } from "@/lib/insurance/transaction";
+import { getInsuranceAction, insuranceCashValueDelta, isInsuranceCashInAction } from "@/lib/insurance/transaction";
 import { loadCommonData, loadSelectedAccount, loadEntriesForAccount, loadEntriesPageForAccount, loadInvestAccountData, loadInvestBalances, loadFixedAssetPositionDisplay, loadFixedAssetTransactionEntries } from "@/lib/server/cached-data";
 import { locateDetailEntryPage } from "@/lib/server/detail-page-query";
 import { parseDetailDateRange } from "@/lib/server/detail-query-filters";
 import { loadBondShellData, loadBondLotOptions, bondSubtypeLabelKey } from "@/lib/server/bond-shell-data";
 import { loadRepoShellData } from "@/lib/server/repo-shell-data";
 import { computePositionDisplay } from "@/lib/invest-balance";
+import { loadExchangeFundShellData } from "@/lib/server/exchange-fund-shell";
+import type { SmartSelectOption } from "@/components/SmartSelect";
 import { revalidateAfterInvestChange, revalidateAfterTxChange } from "@/lib/server/revalidate";
 import { compareDetailEntriesAsc, compareDetailEntriesDescBy, getDetailEntryDisplayDate } from "@/lib/detail-entry-order";
 import { detailFilterScopeKey, loadDetailFilterState } from "@/lib/server/detail-filter-state";
@@ -110,7 +115,7 @@ import { SIDEBAR_CREDIT_CARD_LABEL_TEMPLATE,
   normalizeCreditCardLabelTemplate,
   resolveAccountTableLabel,
   stripVisibleHoverParts, accountRenderSettings } from "@/lib/account-display";
-import { getInvestmentAccountView, isCashLedgerAccount, isDepositAccount, isIncomeExpensePostingAccount, isIncomeExpensePostingOrDepositAccount, isLoanOrSettlementAccountKind, isPureInvestmentAccount,  isTransferDropdownAccount } from "@/lib/account-kind-utils";
+import { getInvestmentAccountView, isCashLedgerAccount, isDepositAccount, isIncomeExpensePostingAccount, isIncomeExpensePostingOrDepositAccount, isInsuranceCashAccount, isLoanOrSettlementAccountKind, isPureInvestmentAccount,  isTransferDropdownAccount } from "@/lib/account-kind-utils";
 import { ALL_CASH_DETAIL_SCOPE_ID, cashLedgerAccountIdsOf, cashLedgerFlowAccountId } from "@/lib/all-cash-entries";
 import { normalizeLoanType, resolveLoanTypeValue } from "@/lib/loan-type";
 import { resolveQuantityDecimals } from "@/lib/fund/unit-precision";
@@ -183,20 +188,12 @@ const INVEST_FAMILY_VIEWS = new Set<string>([
   "investwealth",
   "investbond",
   "investstock",
+  "investexchange",
   "investproperty",
 ]);
 
 
 
-
-function parseMortgageLprDiscountFromText(value?: string | null) {
-  const text = String(value ?? "").trim();
-  if (!text) return null;
-  const match = text.match(/LPR\s*折扣\s*[：:]\s*([0-9]+(?:\.[0-9]+)?)/i);
-  if (!match?.[1]) return null;
-  const discount = Number(match[1]);
-  return Number.isFinite(discount) && discount > 0 ? discount : null;
-}
 
 type AccountQuickEditSource = {
   id: string;
@@ -469,6 +466,8 @@ export default async function Home({
               ? "investbond"
             : viewParamValue === "investstock"
               ? "investstock"
+              : viewParamValue === "investexchange"
+                ? "investexchange"
               : viewParamValue === "investproperty"
                 ? "investproperty"
                 : viewParamValue === "regularinvest"
@@ -655,7 +654,7 @@ export default async function Home({
     viewParam && INVEST_FAMILY_VIEWS.has(viewParam) && isInvestAccount && accountInvestProductType
       ? getInvestmentAccountView(selectedAccount)
       : viewParam;
-  const view: "bill" | "detail" | "allcash" | "investfund" | "investmoney" | "investwealth" | "investbond" | "investstock" | "investproperty" | "regularinvest" | "liability" | "overview" | "deposit" | "insurance" =
+  const view: "bill" | "detail" | "allcash" | "investfund" | "investmoney" | "investwealth" | "investbond" | "investstock" | "investexchange" | "investproperty" | "regularinvest" | "liability" | "overview" | "deposit" | "insurance" =
     isLiabilityAccount
       ? "liability"
       : normalizedViewParam
@@ -696,6 +695,17 @@ export default async function Home({
       : EMPTY_CREDIT_BILL_ENTRY_CHANNEL;
 
   const hid = { householdId };
+
+  // 往来款/贷款视图的 DB 链（还款计划、LPR 折扣流水、全部负债流水、标签、报销关联）
+  // 只依赖 accounts + householdId，与余额计算互不依赖。提前并发启动，让这几段查询与
+  // getMaintainedAccountBalances 等并行执行——此前它们全部串行叠在余额之后，是切换
+  // 往来对象时服务端耗时的大头；在负债段（liabilityAccounts 附近）await 回来。
+  // 查询本体在 src/lib/server/liability-db-chain.ts，与 /api/v1/liability/detail 共用同一口径。
+  const liabilityDbChainPromise: Promise<LiabilityDbChain | null> =
+    view === "liability" ? loadLiabilityDbChain({ householdId, accounts }) : Promise.resolve(null);
+  // 链在后台并发执行；若中途失败而主流程尚未 await 到它，先标记已处理，避免误报 unhandledRejection。
+  liabilityDbChainPromise.catch(() => {});
+
   const where = isAllCashView
     ? cashLedgerAccountIds.length > 0
       ? {
@@ -755,16 +765,22 @@ export default async function Home({
   const canServerLoadDetailExport =
     needsDetailEntries &&
     ((view === "detail" && !!accountId) || (isAllCashView && cashLedgerAccountIds.length > 0));
-  // Sidebar may opt into the browser's completed account snapshot. In that case
+  // Sidebar may opt into the browser's completed snapshot. In that case
   // the client will render cached rows and revalidate them, so repeating the
   // full-ledger page query here only delays the route transition.
+  // 「全部收支记录」同理：那份整份缓存在模块仓库里，RSC 再跑一遍几万行的分页
+  // CTE 只是让路由切换多等 2-3 秒（实测 2.7s），客户端随后就用缓存把表格换掉了。
+  // 「全部」模式也认这个提示：行本来就不从 RSC 取（由客户端分块补齐），
+  // 服务端那页查询对它是纯浪费。
   const useClientDetailCache =
-    params?._detailCache === "1" && view === "detail" && !!accountId && usePagedDetailEntries && !detailAll;
+    params?._detailCache === "1" &&
+    ((view === "detail" && !!accountId) || (isAllCashView && cashLedgerAccountIds.length > 0)) &&
+    usePagedDetailEntries;
   // 明细的默认观测窗口：`设置 → 显示 → 明细默认观测窗口`（年，0 = 不限）。
   // 这不是 URL 筛选，但必须**在服务端就算进查询**：首屏那一页、`共 N 条`、页码
   // 总数都要是范围口径，否则 chip 说「近 3 年」、表头却报全量 4 万多条，进「全部」
   // 还会按全量去拉块 —— 时间轴就等于没掌控住全局。
-  // 有 URL 筛选时不再叠加默认范围（用户明确要看哪一段就看哪一段）。
+  // 有表头筛选时不再叠加默认范围（用户明确要看哪一段就看哪一段）。
   const initialDetailDateRange = (() => {
     if (hasDetailFilters) return null;
     // 用户在时间轴里选过的范围（按视图单独存，见 `detailPaginationPref`）优先：
@@ -1588,6 +1604,11 @@ export default async function Home({
     selectedAccount && isPureInvestmentAccount(selectedAccount) && selectedAccount.investProductType === "stock"
       ? selectedAccount.id
       : stockAccountOptions[0]?.id ?? "";
+  const exchangeFundAccountOptions = investmentAccountOptions.filter((account) => account.investProductType === "exchange_fund");
+  const defaultExchangeFundInvestmentAccountId =
+    selectedAccount && isPureInvestmentAccount(selectedAccount) && selectedAccount.investProductType === "exchange_fund"
+      ? selectedAccount.id
+      : exchangeFundAccountOptions[0]?.id ?? "";
   const propertyAccountOptions = investmentAccountOptions.filter((account) => account.investProductType === "property");
   const defaultPropertyInvestmentAccountId =
     selectedAccount && isPureInvestmentAccount(selectedAccount) && selectedAccount.investProductType === "property"
@@ -1597,6 +1618,14 @@ export default async function Home({
   // Pre-computed hierarchical SS options for modal props
   const allAccountSSOptions = buildAccountSSOptions(); // all accounts for transfer dropdown
   const cashAccountSSOptions = buildAccountSSOptions(a => a.kind === "bank_debit" || a.kind === "cash" || a.kind === "ewallet");
+  // 保险记账的资金账户候选：资金账户 + 信用卡 + 往来款（2026-12-18 用户口径）。
+  // 始终按账户类型收口（不受「限制账户类型」设置影响），避免把贷款/持仓/保险账户列进来。
+  const insuranceCashAccountIds = new Set(accountOptions.filter((a) => isInsuranceCashAccount(a)).map((a) => a.id));
+  const insuranceCashAccountSSOptions = (() => {
+    const options = buildAccountSSOptions().filter((option) => option.isHeader || insuranceCashAccountIds.has(option.id));
+    const usedParents = new Set(options.map((option) => option.parentId).filter(Boolean));
+    return options.filter((option) => !option.isHeader || usedParents.has(option.id));
+  })();
   // Transfers in the cash view stay unchanged: just exclude investment accounts.
   // In the stock view, transfers only allow cash accounts (bank_debit/ewallet) of the same owner.
   const transferOwnerGroupId = (selectedAccount?.groupId ?? "").trim();
@@ -1610,6 +1639,7 @@ export default async function Home({
     ? accountOptions.filter(isStockTransferEligibleAccount)
     : accountOptions.filter((a) => isTransferDropdownAccount(a));
   const stockAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "stock");
+  const exchangeFundAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "exchange_fund");
   const propertyAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "property");
   // 提取实物的目标账户只能是「贵金属实物」固定资产账户（fixedAssetType=collectible，
   // 与 extractMetalToFixedAsset 落库口径一致），房产 / 汽车 / 设备等账户不能接收实物。
@@ -1680,6 +1710,28 @@ export default async function Home({
       ),
       currency: a.currency,
     }));
+  // 保险记账用的资金账户列表（资金账户 + 信用卡 + 往来款，2026-12-18 用户口径）。
+  const insuranceCashAccountList = accountOptions
+    .filter(a => isInsuranceCashAccount(a))
+    .map(a => ({
+      id: a.id,
+      name: a.name,
+      kind: a.kind,
+      groupId: a.groupId ?? "",
+      institutionId: a.institutionId || null,
+      institutionType: a.institutionType || null,
+      counterpartyId: a.counterpartyId || null,
+      counterpartyName: a.counterpartyName || null,
+      isSettlementAccount: a.isSettlementAccount ?? null,
+      isConsumerLoan: a.isConsumerLoan ?? null,
+      label: a.label,
+      title: stripVisibleHoverParts(a.hoverTitle, [a.groupName]),
+      hoverTitle: stripVisibleHoverParts(a.hoverTitle, [a.groupName]),
+      subLabel: joinSSSubLabel(
+        [a.groupName, a.subLabel].filter(part => !!part && !a.label.includes(part)),
+      ),
+      currency: a.currency,
+    }));
   const liabilityTransferAccountList = accountOptions
     .filter(a => a.isAggregate !== true && (a.kind === "bank_debit" || a.kind === "cash" || a.kind === "ewallet" || a.kind === "bank_credit"))
     .map(a => ({
@@ -1721,6 +1773,19 @@ export default async function Home({
       ),
       currency: a.currency,
     }));
+  // 场内基金弹窗用的两个下拉：只放场内基金账户 + 资金账户。
+  // 不走 buildAccountSSOptions —— 关掉「按类型筛选账户」时它会忽略过滤条件，把所有账户都列出来。
+  const exchangeFundAccountSelectOptions: SmartSelectOption[] = exchangeFundAccountOptions.map((account) => ({
+    id: account.id,
+    label: account.label ?? account.name,
+    subLabel: account.subLabel,
+  }));
+  const exchangeFundCashAccountSelectOptions: SmartSelectOption[] = cashAccountList.map((account) => ({
+    id: account.id,
+    label: account.label,
+    subLabel: account.subLabel,
+    currency: account.currency,
+  }));
   // 开放式基金与货币基金是两套口径（净值涨跌 vs 每万份收益），账户不能互串：
   // 货基视图只给货基账户、开放式基金视图只给开放式基金账户。
   // `investProductType` 为空的历史账户两类都放行，否则老数据会在下拉里凭空消失。
@@ -1756,67 +1821,15 @@ export default async function Home({
 
   const liabilityAccounts = accounts.filter((account) => isLoanOrSettlementAccountKind(account.kind) && account.isActive);
   const liabilityAccountEditData = liabilityAccounts.map(toAccountQuickEditValue);
-  const loanRepaymentPlans =
-    view === "liability" && liabilityAccounts.length > 0
-      ? await prisma.regularInvestPlan.findMany({
-          where: {
-            ...hid,
-            accountId: { in: liabilityAccounts.map((account) => account.id) },
-            fundCode: "loan_repayment",
-            status: { in: [RegularInvestStatus.active, RegularInvestStatus.paused] },
-          },
-          select: {
-            id: true,
-            accountId: true,
-            amount: true,
-            intervalUnit: true,
-            intervalValue: true,
-            executionDay: true,
-            memo: true,
-            startDate: true,
-            nextRunDate: true,
-            lastRunDate: true,
-            cashAccountId: true,
-            totalRuns: true,
-            executedRuns: true,
-            status: true,
-          },
-          orderBy: [{ status: "asc" }, { nextRunDate: "asc" }],
-        })
-      : [];
+  const liabilityDbChain = await liabilityDbChainPromise;
+  const loanRepaymentPlans = liabilityDbChain?.loanRepaymentPlans ?? [];
   const loanRateAdjustmentsByAccountId =
-    view === "liability" && loanRepaymentPlans.length > 0
-      ? await listLoanRateAdjustmentsByAccountIds({
-          householdId,
-          accountIds: loanRepaymentPlans.map((plan) => plan.accountId),
-        })
-      : new Map<string, Array<{ effectiveDate: string; annualRate: number }>>();
-  const liabilityBorrowLprDiscountEntries =
-    view === "liability" && liabilityAccounts.length > 0
-      ? await prisma.txRecord.findMany({
-          where: {
-            deletedAt: null,
-            ...hid,
-            source: { in: ["liability_borrow_in", "liability_financed_purchase"] },
-            accountId: { in: liabilityAccounts.map((account) => account.id) },
-          },
-          select: { accountId: true, date: true, note: true, toNote: true },
-          orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-        })
-      : [];
-  const liabilityBorrowLprDiscountByAccountId = new Map<string, number>();
-  const liabilityBorrowStartDateByAccountId = new Map<string, string>();
-  for (const entry of liabilityBorrowLprDiscountEntries) {
-    const discount = parseMortgageLprDiscountFromText(entry.note) ?? parseMortgageLprDiscountFromText(entry.toNote);
-    if (discount != null && !liabilityBorrowLprDiscountByAccountId.has(entry.accountId)) {
-      liabilityBorrowLprDiscountByAccountId.set(entry.accountId, discount);
-    }
-    const dateKey = formatDateUtc(entry.date);
-    const existingDate = liabilityBorrowStartDateByAccountId.get(entry.accountId);
-    if (!existingDate || dateKey < existingDate) {
-      liabilityBorrowStartDateByAccountId.set(entry.accountId, dateKey);
-    }
-  }
+    liabilityDbChain?.loanRateAdjustmentsByAccountId
+    ?? new Map<string, Array<{ effectiveDate: string; annualRate: number }>>();
+  const liabilityBorrowLprDiscountByAccountId =
+    liabilityDbChain?.liabilityBorrowLprDiscountByAccountId ?? new Map<string, number>();
+  const liabilityBorrowStartDateByAccountId =
+    liabilityDbChain?.liabilityBorrowStartDateByAccountId ?? new Map<string, string>();
   const loanRepaymentPlanByAccountId = new Map<string, (typeof loanRepaymentPlans)[number]>();
   const loanAutoDebitPlanByAccountId = new Map<string, (typeof loanRepaymentPlans)[number]>();
   for (const plan of loanRepaymentPlans) {
@@ -1898,92 +1911,27 @@ export default async function Home({
     timeZone: await getRequestTimeZone(),
   });
 
-  const loanRepaymentPlanIds = loanRepaymentPlans.map((plan) => plan.id);
-  const liabilityEntriesRaw =
-    view === "liability" && liabilityAccounts.length > 0
-      ? await prisma.txRecord.findMany({
-          where: {
-            deletedAt: null,
-            ...hid,
-            OR: [
-              { accountId: { in: liabilityAccounts.map((account) => account.id) } },
-              { toAccountId: { in: liabilityAccounts.map((account) => account.id) } },
-              ...(loanRepaymentPlanIds.length > 0 ? [{ regularInvestPlanId: { in: loanRepaymentPlanIds } }] : []),
-            ],
-          },
-          select: {
-            id: true,
-            // 合并还款批次：同一次还款的几笔转账在「往来款 / 贷款」明细里折叠成一行。
-            transferGroupId: true,
-            date: true,
-            createdAt: true,
-            dayOrder: true,
-            type: true,
-            amount: true,
-            accountId: true,
-            toAccountId: true,
-            source: true,
-            categoryId: true,
-            categoryName: true,
-            counterpartyInstitutionId: true,
-            postedAt: true,
-            note: true,
-            toNote: true,
-            principalAmount: true,
-            interestAmount: true,
-            feeAmount: true,
-            voucherAmount: true,
-            reconciledBalance: true,
-            regularInvestPlanId: true,
-            installmentNo: true,
-            fundSubtype: true,
-            fundConfirmDate: true,
-            fundArrivalDate: true,
-            EntryTag: { select: { tagId: true } },
-          },
-          // 末位补 id：同一天、且 createdAt 相同的流水（批量导入/批量建账常见）
-          // 若不给出稳定的 tie-break，Postgres 的返回顺序会随执行计划变化，明细行序
-          // 就会和余额折叠顺序（compareDetailEntriesAsc）打架。口径与
-          // detail-entry-order 的降序比较器一致。
-          orderBy: [{ date: "desc" }, { createdAt: "desc" }, { id: "desc" }],
-          // 负债流水随自动扣款/账单逐月增长（默认账本已 4500+ 条），上限过低会按日期截断最老历史，
-          // 导致还款计划表早期期次「消失」（2026-09-14 实证：3000 条只覆盖到 2018-12，期次 1-19 不显示）。
-          take: 50000,
-        })
-      : [];
+  const liabilityEntriesRaw = liabilityDbChain?.liabilityEntriesRaw ?? [];
   // 往来明细的「标签」列与批量改标签要显示同一个名字：Tag 表很小，按账本一次取全。
   const liabilityTagNameById = new Map<string, string>();
-  if (liabilityEntriesRaw.length > 0) {
-    const liabilityTags = await prisma.tag.findMany({
-      where: readableTagWhere(householdId),
-      select: { id: true, name: true },
-    });
-    for (const tag of liabilityTags) liabilityTagNameById.set(tag.id, tag.name);
+  for (const tag of liabilityDbChain?.liabilityTags ?? []) {
+    liabilityTagNameById.set(tag.id, tag.name);
   }
   // 往来款明细要标出「这笔已被报销单关联」：关联表本身很小，按账本一次取全，
   // 避免拿 5 万条流水 id 去拼 IN 查询。
   const reimbursementLinkByEntryId = new Map<string, { id: string; title: string; stage: "submitted" | "approved" | "paid" }>();
-  if (liabilityEntriesRaw.length > 0) {
-    const reimbursementLinks = await prisma.reimbursementTransaction.findMany({
-      where: { Reimbursement: { ...hid, deletedAt: null } },
-      select: {
-        txRecordId: true,
-        Reimbursement: { select: { id: true, title: true, approvedAmount: true, paymentTxRecordId: true } },
-      },
+  for (const link of liabilityDbChain?.reimbursementLinks ?? []) {
+    // 三步进度与报销单生命周期一致：建单即「已填报」，审批金额确认即「已审核」，打款流水生成即「已回款」。
+    const stage = link.Reimbursement.paymentTxRecordId
+      ? "paid"
+      : link.Reimbursement.approvedAmount != null
+      ? "approved"
+      : "submitted";
+    reimbursementLinkByEntryId.set(link.txRecordId, {
+      id: link.Reimbursement.id,
+      title: link.Reimbursement.title,
+      stage,
     });
-    for (const link of reimbursementLinks) {
-      // 三步进度与报销单生命周期一致：建单即「已填报」，审批金额确认即「已审核」，打款流水生成即「已回款」。
-      const stage = link.Reimbursement.paymentTxRecordId
-        ? "paid"
-        : link.Reimbursement.approvedAmount != null
-        ? "approved"
-        : "submitted";
-      reimbursementLinkByEntryId.set(link.txRecordId, {
-        id: link.Reimbursement.id,
-        title: link.Reimbursement.title,
-        stage,
-      });
-    }
   }
   applyLiabilityRowEntryMetrics({
     liabilityRows,
@@ -2147,6 +2095,7 @@ export default async function Home({
   const stockRepo = repoShellData
     ? {
         lots: repoShellData.lots,
+        legs: repoShellData.legs,
         totalPrincipal: repoShellData.totalPrincipal,
         totalExpectedInterest: repoShellData.totalExpectedInterest,
         totalRealizedProfit: repoShellData.totalRealizedProfit,
@@ -2208,6 +2157,10 @@ export default async function Home({
     : [];
   const investstockData = view === "investstock" && accountId
     ? await computePositionDisplay(ctx, accountId)
+    : null;
+  // 场内基金：持仓表 + 交易明细都来自独立的 exchange_fund_* 表。
+  const investexchangeData = view === "investexchange" && accountId
+    ? await loadExchangeFundShellData({ householdId, accountId })
     : null;
   let investpropertyData: Awaited<ReturnType<typeof loadFixedAssetPositionDisplay>> | null = null;
   let investpropertyEntries: Awaited<ReturnType<typeof loadFixedAssetTransactionEntries>> = [];
@@ -2705,21 +2658,37 @@ export default async function Home({
     view === "insurance"
       ? (await loadInsuranceTransactionDetailLike({ householdId, accountId: accountId ?? "" }))
           .map((entry) => {
-            const insuranceSubtype = String(entry.fundSubtype ?? "");
-            const isRedeemEntry = insuranceSubtype === "redeem" || insuranceSubtype === "switch_out";
-            const cashAccountId = isRedeemEntry ? (entry.toAccountId ?? null) : (entry.accountId ?? null);
-            const cashAccountFallbackName = isRedeemEntry ? (entry.toAccountName ?? "") : (entry.accountName ?? "");
+            const insuranceAction = getInsuranceAction({
+              source: "insurance",
+              insuranceAction: (entry as { insuranceAction?: string | null }).insuranceAction ?? null,
+              fundSubtype: entry.fundSubtype ?? null,
+            });
+            const isCashInEntry = isInsuranceCashInAction(insuranceAction);
+            const cashAccountId = isCashInEntry ? (entry.toAccountId ?? null) : (entry.accountId ?? null);
+            const cashAccountFallbackName = isCashInEntry ? (entry.toAccountName ?? "") : (entry.accountName ?? "");
             const { label: cashAccountLabel, title: cashAccountTitle } = resolveAccountTableLabel(
               cashAccountId,
               cashAccountFallbackName,
               accountTableLabelLookup,
             );
-            const amount = isRedeemEntry ? Math.abs(toNumber(entry.amount)) : -Math.abs(toNumber(entry.amount));
+            const amount = isCashInEntry ? Math.abs(toNumber(entry.amount)) : -Math.abs(toNumber(entry.amount));
             const entryDate = toYmdOrNull(entry.date) ?? "";
+            const typeLabel =
+              insuranceAction === "refund"
+                ? t("insuranceShell.entryType.refund")
+                : insuranceAction === "dividend"
+                  ? t("insuranceShell.entryType.dividend")
+                  : insuranceAction === "maturity"
+                    ? t("insuranceShell.entryType.maturity")
+                    : insuranceAction === "renewal"
+                      ? t("insuranceShell.entryType.renewalPolicy")
+                      : insuranceAction === "additional_premium"
+                        ? t("insuranceShell.entryType.additionalPremium")
+                        : t("insuranceShell.renewal");
             return {
               id: entry.id,
               date: entryDate,
-              typeLabel: isRedeemEntry ? t("fund.subtype.redeem") : t("insuranceShell.entryType.premium"),
+              typeLabel,
               productName: entry.fundName ?? "",
               cashAccountLabel,
               cashAccountTitle,
@@ -2737,9 +2706,10 @@ export default async function Home({
                 date: entryDate,
                 amount: Math.abs(toNumber(entry.amount)),
                 note: entry.note ?? "",
-                accountId: isRedeemEntry ? (entry.accountId ?? "") : (entry.toAccountId ?? ""),
-                cashAccountId: isRedeemEntry ? (entry.toAccountId ?? "") : (entry.accountId ?? ""),
+                accountId: isCashInEntry ? (entry.accountId ?? "") : (entry.toAccountId ?? ""),
+                cashAccountId: isCashInEntry ? (entry.toAccountId ?? "") : (entry.accountId ?? ""),
                 insuranceProductId: (entry as { insuranceProductId?: string | null }).insuranceProductId ?? null,
+                insuranceAction,
                 fundName: entry.fundName ?? undefined,
                 fundProductType: entry.fundProductType ?? undefined,
                 fundSubtype: entry.fundSubtype ?? undefined,
@@ -2759,6 +2729,7 @@ export default async function Home({
           const metricMode = getInsuranceMetricMode(product.productType, product.accountingType, product.cashValueEnabled);
           const balance = relatedEntries.reduce((sum, entry) => sum + insuranceCashValueDelta({
             amount: entry.amount,
+            insuranceAction: entry.edit?.insuranceAction,
             fundSubtype: entry.edit?.fundSubtype,
             source: "insurance",
           }), 0);
@@ -3349,6 +3320,7 @@ export default async function Home({
                   导航用的默认入口），不是用户说的胶囊菜单；改菜单结构优先改这里的
                   actions 数组，两处都要改时保持同构。 */}
               <UnifiedEntryLauncher
+                hideDefaultActionInMenu={isInsuranceView}
                 defaultAction={
                   isDepositView
                     ? "deposit"
@@ -3356,6 +3328,8 @@ export default async function Home({
                       ? "bond"
                     : view === "investstock"
                       ? "stock"
+                    : view === "investexchange"
+                      ? "exchange-fund"
                     : view === "investproperty"
                       ? "property"
                     : currentInvestData
@@ -3397,6 +3371,8 @@ export default async function Home({
                   defaultStockAccountId: defaultStockInvestmentAccountId,
                   defaultStockCashAccountId,
                   defaultStockTransferFromAccountId,
+                  defaultExchangeFundAccountId: defaultExchangeFundInvestmentAccountId,
+                  defaultExchangeFundCashAccountId: defaultInvestCashAccountId,
                   defaultPropertyAccountId: defaultPropertyInvestmentAccountId,
                   defaultMetalAccountId: defaultMetalInvestmentAccountId,
                   defaultWealthAccountId: defaultWealthAccountForSelectedInstitution,
@@ -3441,11 +3417,14 @@ export default async function Home({
                   {
                     key: "investment",
                     label: t("entry.kind.investment"),
-                    // 基金分两类产品：开放式基金按净值/份额，货币基金净值恒为 1、收益红利再投。
-                    // 子项用 productType 锁定弹窗的产品类型，不受当前账户/视图影响。
+                    // 基金分三类产品：开放式基金按净值/份额，货币基金净值恒为 1、收益红利再投，
+                    // 场内基金按成交价 × 份额。前两项用 productType 锁定弹窗的产品类型，
+                    // 不受当前账户/视图影响；场内基金有自己的记账窗，打开后可在页签里
+                    // 切买入/卖出/分红/份额拆分/份额合并。
                     children: [
                       { key: "investment", label: t("investment.product.fund"), productType: "fund" },
                       { key: "investment", label: t("investment.product.money"), productType: "money" },
+                      { key: "exchange-fund", label: t("investment.product.exchange_fund") },
                     ],
                   },
                   {
@@ -3594,6 +3573,13 @@ export default async function Home({
                 cashAccounts={cashAccountList}
                 cashAccountSSOptions={cashAccountSSOptions}
                 editInvestmentAction={editInvestment}
+              />
+              <ExchangeFundEntryHost
+                accountOptions={exchangeFundAccountSelectOptions}
+                cashAccountOptions={exchangeFundCashAccountSelectOptions}
+                defaultAccountId={defaultExchangeFundInvestmentAccountId}
+                defaultCashAccountId={defaultInvestCashAccountId}
+                nestedFieldData={nestedFieldData}
               />
               <PropertyFormModal
                 defaultPropertyAccountId={defaultPropertyInvestmentAccountId}
@@ -3764,14 +3750,14 @@ export default async function Home({
               <InsuranceFormModal
                 mode="create"
                 accountId={selectedAccount?.id ?? investmentAccountOptions[0]?.id ?? ""}
-                cashAccounts={cashAccountList}
-                cashAccountSSOptions={cashAccountSSOptions}
+                cashAccounts={insuranceCashAccountList}
+                cashAccountSSOptions={insuranceCashAccountSSOptions}
                 nestedFieldData={nestedFieldData}
               />
               {!isInsuranceView ? (
                 <InsuranceEntryEditBridge
-                  cashAccounts={cashAccountList}
-                  cashAccountSSOptions={cashAccountSSOptions}
+                  cashAccounts={insuranceCashAccountList}
+                  cashAccountSSOptions={insuranceCashAccountSSOptions}
                   nestedFieldData={nestedFieldData}
                 />
               ) : null}
@@ -3899,10 +3885,7 @@ export default async function Home({
                     <CreditBillSummaryTable
                       accountId={selectedAccount?.id ?? ""}
                       accountName={selectedAccount?.name ?? ""}
-                      billingDay={creditBillingDay}
                       billingDayTxPeriod={billingDayTxPeriod}
-                      repaymentDay={repaymentDay}
-                      repaymentOffsetDays={repaymentOffsetDays}
                       billingDayRules={billingDayRules}
                       rows={creditBillSummaryRows}
                       initialPage={currentPage}
@@ -3952,6 +3935,7 @@ export default async function Home({
                 objectName: row.objectName,
                 itemName: row.itemName,
                 accountId: row.accountId,
+                accountIds: row.accountIds,
                 institutionId: row.institutionId,
                 counterpartyId: row.counterpartyId,
                 counterpartyReimbursementEnabled: row.counterpartyReimbursementEnabled,
@@ -4019,8 +4003,8 @@ export default async function Home({
               initialShowCleared={showCleared}
               holdings={insuranceHoldings}
               entries={insuranceEntries}
-              cashAccounts={cashAccountList}
-              cashAccountSSOptions={cashAccountSSOptions}
+              cashAccounts={insuranceCashAccountList}
+              cashAccountSSOptions={insuranceCashAccountSSOptions}
               accountLabelById={accountLabelRecords}
               accountTitleById={accountTitleRecords}
               familyMemberOptions={institutions
@@ -4137,6 +4121,17 @@ export default async function Home({
               accountOptions={accountOptions}
               categoryOptions={categoryBatchReplaceOptions}
               tagOptions={tagBatchReplaceOptions}
+            />
+          ) : view === "investexchange" && investexchangeData ? (
+            <ExchangeFundShell
+              key={`investexchange-${accountId}`}
+              accountId={accountId}
+              accountLabel={selectedAccountLabel}
+              currency={selectedAccount?.currency ?? baseCurrency}
+              holdings={JSON.parse(JSON.stringify(investexchangeData.holdings))}
+              entries={JSON.parse(JSON.stringify(investexchangeData.entries))}
+              totals={investexchangeData.totals}
+              defaultCashAccountId={defaultInvestCashAccountId}
             />
           ) : view === "investstock" && investstockData ? (
             <StockHoldingsPanel

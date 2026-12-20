@@ -63,17 +63,19 @@ import {
   type EntryBalanceChange,
 } from "@/lib/server/account-balance";
 import { createPlainLedgerEntry } from "@/lib/server/ledger-entry-create";
-import { creditBillEffectiveDate } from "@/lib/credit/billing";
 import { loadCreditCardBillGroupBalances } from "@/lib/server/credit-card-display-balance";
 import { fundArrivalDate as computeFundArrivalDate, resolveFundDates } from "@/lib/fund/confirmDays";
 import { getFundFeeRateByDate } from "@/lib/fund/feeRate";
-import { toNumber, toStatementMonth, startOfDayUtc, formatDateUtc } from "@/lib/date-utils";
+import { toNumber, startOfDayUtc, formatDateUtc, parseDateTimeInputToUtc, preserveTimeOfDayUtc, resolvePostedAtUtc } from "@/lib/date-utils";
 import { logger } from "@/lib/logger";
-import { isAdvanceFundingAccount, isDepositAccount, isDepositPostingCategoryAllowed, isIncomeExpensePostingAccount, isInsuranceAccount, isLoanOrSettlementAccountKind, isPureInvestmentAccount, isSpecialCashTargetAccount } from "@/lib/account-kind-utils";
-import { inferTransferLiabilityMode, liabilitySourceForMode, ORDINARY_TRANSFER_SOURCE } from "@/lib/liability";
+import { isAdvanceFundingAccount, isDepositAccount, isIncomeExpensePostingAllowed, isInsuranceAccount, isPureInvestmentAccount } from "@/lib/account-kind-utils";
 import { ALL_CASH_DETAIL_SCOPE_ID, cashLedgerAccountIdsOf, isAllCashDetailScope } from "@/lib/all-cash-entries";
 import { getOrCreateInsuranceAccount } from "@/lib/insurance/autoAccount";
-import { normalizeInsuranceAction } from "@/lib/insurance/transaction";
+import {
+  isInsuranceActionAllowedForProduct,
+  normalizeInsuranceAction,
+} from "@/lib/insurance/transaction";
+import { applyInsuranceTerminalPolicyStatus } from "@/lib/server/insurance-policy-status";
 import { resolveOrCreateDepositAccount } from "@/lib/server/deposit-account";
 import { resolveOrCreateDepositProduct } from "@/lib/server/deposit-product";
 import { resolveOrCreateWealthProduct } from "@/lib/server/wealth-product";
@@ -84,6 +86,13 @@ import { resolveOrCreateAdvanceAccount } from "@/lib/server/advance-account";
 import { CREDIT_BILL_IMPACT_SELECT, invalidateCreditCardCycleCacheForAccountIds } from "@/lib/server/credit-card-cycle-cache";
 import { materializeDueInstallmentPayments } from "@/lib/server/credit-card-installment";
 import { prepareEntryUndo, saveCreatedEntryUndo, saveEntryUndo } from "@/lib/server/entry-undo";
+import {
+  plainEntryClearedFields,
+  plainEntryStatementMonth,
+  transferEntryStatementMonth,
+  transferSourceFor,
+  validateTransferAccounts,
+} from "@/lib/server/entry-mutation-rules";
 import { buildDetailExportRowsForScope } from "@/lib/server/detail-export-rows";
 import { getServerT } from "@/lib/server/i18n";
 import { encodeScheduledTaskMemo } from "@/lib/scheduled-task";
@@ -104,13 +113,12 @@ import {
 } from "@/lib/fund/transactions";
 import { regularInvestRefundNote } from "@/lib/fund/regular-invest-display";
 import { normalizeFundDisplayName, resolveFundName } from "@/lib/fund/fundProfile";
-import { normalizeCurrency, resolveSameCurrencyTransfer } from "@/lib/currency";
+import { normalizeCurrency } from "@/lib/currency";
 import { resolveAdvanceTransfer } from "@/lib/advance-transfer";
 import {
   ENTRY_ORIGIN_MANUAL,
   isCreditCardRepaymentTransfer,
   isFundBuyRefundCashLeg,
-  statementMonthForTransfer,
   TRANSACTION_SOURCE_REGULAR_INVEST_REFUND,
 } from "@/lib/transaction-semantics";
 import { ensureSettlementTransferCategory, resolveCategorySnapshot, resolveCreditCardRepaymentCategory } from "@/lib/default-categories";
@@ -131,6 +139,7 @@ import { syncIndependentBusinessTransactionFromTxRecord } from "@/lib/server/bus
 import { upsertStatementCategoryRuleFromSavedRecord } from "@/lib/statement/category-rules";
 import { upsertStatementInstitutionRuleFromUserEdit } from "@/lib/statement/recognition-rules";
 import { DETAIL_ALL_PAGE_SIZE } from "@/lib/detail-pagination-preference";
+import { stripRepoNotePrefix } from "@/lib/repo";
 import {
   locateDetailPage,
   queryDetailDateBounds,
@@ -311,6 +320,8 @@ function toDateOrNull(val: unknown): Date | null {
   if (!val) return null;
   const s = String(val).trim();
   if (!s) return null;
+  const wallClock = parseDateTimeInputToUtc(s);
+  if (wallClock) return wallClock;
   const d = new Date(s);
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -990,6 +1001,116 @@ async function editSplitWealthTransactionFromBody(body: Record<string, unknown>,
   return result;
 }
 
+/**
+ * 债券/逆回购存单上下文：编辑分流与条款回填都要用。
+ *
+ * 逆回购借出行的资金分录在债券侧还有一条存单（`bondTransaction.cashEntryId` 指向
+ * 这条分录）。`bondInstrumentKind` 决定前端「编辑」是开逆回购窗还是债券窗，所以
+ * 明细单条、分页列表、写入响应三处必须给同一份字段（2026-12-14 用户报障：
+ * 从股票资金账户点逆回购支出，弹出的是债券窗）。
+ *
+ * 逆回购的回款腿也要认：它自己是一条 `action=redeem` 的存单行，直接拿它的 id
+ * 回填会取不到条款、保存也找不到存单。所以回款腿解析到原存单，并把编辑目标行
+ * 指回借出腿（`bondEditEntryId`），保存仍改那一张存单。普通债券的回款行保持原样。
+ */
+async function loadBondEntryContext(entry: {
+  id: string;
+  householdId?: string | null;
+  fundProductType?: string | null;
+}) {
+  const empty = {
+    bondInstrumentKind: null as string | null,
+    bondTransactionId: null as string | null,
+    bondEditEntryId: null as string | null,
+    bondStockAccountId: null as string | null,
+    bondCashAccountId: null as string | null,
+    bondUserNote: null as string | null,
+    bondRedeemed: false,
+    bondTermDays: null as number | null,
+    bondMaturityDate: null as string | null,
+    bondPrincipalAmount: null as number | null,
+    sourceBondTransactionId: null as string | null,
+    businessTransactionId: null as string | null,
+  };
+  if (entry.fundProductType !== "bond" || !entry.householdId) return empty;
+  const bondRow = await prisma.bondTransaction.findFirst({
+    where: { householdId: entry.householdId, cashEntryId: entry.id, deletedAt: null },
+    select: {
+      id: true,
+      accountId: true,
+      cashEntryId: true,
+      cashAccountId: true,
+      productName: true,
+      instrumentKind: true,
+      action: true,
+      termDays: true,
+      maturityDate: true,
+      sourceBondTransactionId: true,
+      grossAmount: true,
+    },
+  });
+  if (!bondRow) return empty;
+  let lot = bondRow;
+  // 只有逆回购回款腿借用原存单（编辑落到借出腿）；普通债券的付息/赎回/核销
+  // 子行保持自身，供债券窗按 sourceBondTransactionId 预选所属存单。
+  let repoRedeemRedirect = false;
+  if (bondRow.action === "redeem" && bondRow.sourceBondTransactionId) {
+    const sourceLot = await prisma.bondTransaction.findFirst({
+      where: { id: bondRow.sourceBondTransactionId, householdId: entry.householdId, deletedAt: null },
+      select: {
+        id: true,
+        accountId: true,
+        cashEntryId: true,
+        cashAccountId: true,
+        productName: true,
+        instrumentKind: true,
+        action: true,
+        termDays: true,
+        maturityDate: true,
+        sourceBondTransactionId: true,
+        grossAmount: true,
+      },
+    });
+    if (sourceLot && sourceLot.action === "buy" && sourceLot.instrumentKind === "repo") {
+      lot = sourceLot;
+      repoRedeemRedirect = true;
+    }
+  }
+  // 逆回购存单是否已回款：已回款时编辑窗要按「已回款」回填，保存时重算回款腿。
+  const redeemLookupLotId = repoRedeemRedirect ? lot.id : (bondRow.sourceBondTransactionId ?? bondRow.id);
+  const bondRedeemed = bondRow.action === "redeem" || Boolean(await prisma.bondTransaction.findFirst({
+    where: {
+      householdId: entry.householdId,
+      sourceBondTransactionId: redeemLookupLotId,
+      action: "redeem",
+      deletedAt: null,
+    },
+    select: { id: true },
+  }));
+  // 备注要给存单自己的（借出腿），不能拿回款行的「到期自动回款」回填：
+  // 保存时它会写回存单，借出腿备注就会多出一句回款状态。
+  const bondUserNote = lot.instrumentKind === "repo" && lot.cashEntryId
+    ? stripRepoNotePrefix(
+        (await prisma.txRecord.findUnique({ where: { id: lot.cashEntryId }, select: { note: true } }))?.note ?? "",
+        lot.productName,
+      )
+    : null;
+  return {
+    bondInstrumentKind: lot.instrumentKind ?? null,
+    bondTransactionId: lot.id,
+    bondEditEntryId: lot.cashEntryId ?? null,
+    bondStockAccountId: lot.accountId ?? null,
+    bondCashAccountId: lot.cashAccountId ?? null,
+    bondUserNote,
+    bondRedeemed,
+    bondTermDays: lot.termDays ?? null,
+    bondMaturityDate: lot.maturityDate ? formatDateUtc(lot.maturityDate) : null,
+    bondPrincipalAmount: lot.grossAmount == null ? null : toNumber(lot.grossAmount),
+    sourceBondTransactionId: repoRedeemRedirect ? null : (bondRow.sourceBondTransactionId ?? null),
+    businessTransactionId: repoRedeemRedirect ? lot.id : bondRow.id,
+  };
+}
+
 async function loadApiDetailRecord(entryId: string) {
   const entry = await prisma.txRecord.findUnique({
     where: { id: entryId },
@@ -1004,24 +1125,7 @@ async function loadApiDetailRecord(entryId: string) {
   if (!entry) return null;
   // 逆回购借出行在债券侧还有一条存单：编辑时要靠存单上的 instrumentKind 判断
   // 走逆回购窗口（而不是债券窗），并回填期限/到期日。
-  const bondRow = entry.fundProductType === "bond" && entry.householdId
-    ? await prisma.bondTransaction.findFirst({
-        where: { householdId: entry.householdId, cashEntryId: entry.id, deletedAt: null },
-        select: { id: true, instrumentKind: true, action: true, termDays: true, maturityDate: true },
-      })
-    : null;
-  // 逆回购存单是否已回款：已回款时编辑窗要锁住金额/日期，否则会和入账的回款对不上。
-  const bondRedeemed = bondRow && bondRow.action === "buy"
-    ? Boolean(await prisma.bondTransaction.findFirst({
-        where: {
-          householdId: entry.householdId ?? undefined,
-          sourceBondTransactionId: bondRow.id,
-          action: "redeem",
-          deletedAt: null,
-        },
-        select: { id: true },
-      }))
-    : false;
+  const bondContext = await loadBondEntryContext(entry);
   const linkedWealthTransactionId = linkedWealthTransactionIdOf(entry);
   const linkedWealthTransaction = linkedWealthTransactionId && entry.householdId
     ? await prisma.wealthTransaction.findFirst({
@@ -1034,6 +1138,7 @@ async function loadApiDetailRecord(entryId: string) {
     })
     : null;
   const linkedStockTransaction = linkedStockTransactionOf(entry);
+  const linkedExchangeFundTransaction = linkedExchangeFundTransactionOf(entry);
   return {
     id: entry.id,
     date: formatDateUtc(entry.date),
@@ -1092,14 +1197,11 @@ async function loadApiDetailRecord(entryId: string) {
     fundArrivalDate: entry.fundArrivalDate ? formatDateUtc(entry.fundArrivalDate) : null,
     fundArrivalAmount: entry.fundArrivalAmount ? toNumber(entry.fundArrivalAmount) : null,
     source: entry.source,
-    bondInstrumentKind: bondRow?.instrumentKind ?? null,
-    bondTransactionId: bondRow?.id ?? null,
-    bondRedeemed,
-    bondTermDays: bondRow?.termDays ?? null,
-    bondMaturityDate: bondRow?.maturityDate ? formatDateUtc(bondRow.maturityDate) : null,
+    ...bondContext,
     ...buildEntryBusinessLinkSummary(entry),
     ...(linkedWealthTransaction ? linkedWealthDetailFields(entry, linkedWealthTransaction) : {}),
     ...(linkedStockTransaction ? linkedStockDetailFields(linkedStockTransaction) : {}),
+    ...(linkedExchangeFundTransaction ? linkedExchangeFundDetailFields(linkedExchangeFundTransaction) : {}),
     attachments: mapEntryAttachments(entry),
     entryTags: mapEntryTags(entry),
   };
@@ -1243,6 +1345,41 @@ function linkedStockDetailFields(stockRow: any) {
       price: stockRow.price == null ? null : toNumber(stockRow.price),
       brokerTradeId: stockRow.brokerTradeId ?? null,
       note: stockRow.note ?? null,
+    },
+  };
+}
+
+function linkedExchangeFundTransactionOf(entry: {
+  EntryBusinessLinkCash?: Array<{ exchangeFundTransactionId?: string | null; ExchangeFundTransaction?: any | null }> | null;
+  EntryBusinessLinkBusiness?: Array<{ exchangeFundTransactionId?: string | null; ExchangeFundTransaction?: any | null }> | null;
+}) {
+  return [...(entry.EntryBusinessLinkCash ?? []), ...(entry.EntryBusinessLinkBusiness ?? [])]
+    .find((link) => link.exchangeFundTransactionId && link.ExchangeFundTransaction && !link.ExchangeFundTransaction.deletedAt)
+    ?.ExchangeFundTransaction ?? null;
+}
+
+function linkedExchangeFundDetailFields(row: any) {
+  return {
+    exchangeFundTransactionId: row.id,
+    exchangeFundTransaction: {
+      id: row.id,
+      fundAccountId: row.fundAccountId,
+      cashAccountId: row.cashAccountId ?? null,
+      cashEntryId: row.cashEntryId ?? null,
+      securityId: row.securityId ?? null,
+      market: row.market ?? "",
+      fundCode: row.fundCode ?? "",
+      fundName: row.fundName ?? null,
+      variant: row.variant ?? null,
+      action: row.action,
+      tradeDate: row.tradeDate ? formatDateUtc(row.tradeDate) : "",
+      settleDate: row.settleDate ? formatDateUtc(row.settleDate) : null,
+      grossAmount: row.grossAmount == null ? null : toNumber(row.grossAmount),
+      netAmount: row.netAmount == null ? null : toNumber(row.netAmount),
+      quantity: row.quantity == null ? null : toNumber(row.quantity),
+      price: row.price == null ? null : toNumber(row.price),
+      fee: row.fee == null ? null : toNumber(row.fee),
+      note: row.note ?? null,
     },
   };
 }
@@ -1500,6 +1637,9 @@ const DETAIL_LIST_ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "dayOrder",
   "amount",
   "bookAmount",
+  // 券 / 包抵扣：到达账户明细要按 amount + voucherAmount 显示全额（客户端
+  // effectiveAmountForAccount 读取），裁掉它会让收款方只显示实付金额。
+  "voucherAmount",
   "currency",
   "displayAmount",
   "displayCurrency",
@@ -1545,6 +1685,12 @@ const DETAIL_LIST_ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "fundArrivalAmount",
   "depositAnnualRate",
   "depositInterest",
+  "depositSourceEntryId",
+  "depositMaturityAction",
+  "depositInterestPayoutFrequency",
+  "depositInterestCalcBasis",
+  "propertyAssetId",
+  "propertyAssetAccountId",
   "metalTypeName",
   "metalUnitName",
   "metalQuantity",
@@ -1561,6 +1707,19 @@ const DETAIL_LIST_ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "installmentPrincipal",
   "installmentInterest",
   "businessTransactionId",
+  // 逆回购借出行：明细里点「编辑」要按存单品种分流到逆回购窗（不是债券窗），
+  // 并回填期限/到期日/是否已回款。
+  "bondInstrumentKind",
+  "bondTransactionId",
+  "bondEditEntryId",
+  "bondStockAccountId",
+  "bondCashAccountId",
+  "bondUserNote",
+  "bondRedeemed",
+  "bondTermDays",
+  "bondMaturityDate",
+  "bondPrincipalAmount",
+  "sourceBondTransactionId",
   "businessLinkCount",
   "businessLinkLabels",
   "attachments",
@@ -1946,6 +2105,16 @@ export async function GET(req: Request) {
         ? await resolveFundTransactionFeeRate(linkedFundTransaction)
         : await resolveRecordFundFeeRate(record);
       const linkedStockTransaction = linkedStockTransactionOf(record);
+      const linkedExchangeFundTransaction = linkedExchangeFundTransactionOf(record);
+      // 编辑窗先按 id 取这一条完整记录再决定开哪个窗，逆回购存单标识必须在这里给出。
+      const bondContext = await loadBondEntryContext(record);
+      // 关联固定资产的支出：资产与资产账户挂在 property_transactions 上，明细行本身没有。
+      const propertyLink = record.householdId
+        ? await prisma.propertyTransaction.findFirst({
+            where: { householdId: record.householdId, cashEntryId: record.id, deletedAt: null },
+            select: { accountId: true, propertyAssetId: true },
+          })
+        : null;
       const entry = {
         id: record.id,
         date: formatDateUtc(record.date),
@@ -2004,6 +2173,11 @@ export async function GET(req: Request) {
         depositAnnualRate: record.depositAnnualRate ? toNumber(record.depositAnnualRate) : null,
         depositInterest: record.depositInterest ? toNumber(record.depositInterest) : null,
         depositSourceEntryId: record.depositSourceEntryId ?? null,
+        depositMaturityAction: record.depositMaturityAction ?? null,
+        depositInterestPayoutFrequency: record.depositInterestPayoutFrequency ?? null,
+        depositInterestCalcBasis: record.depositInterestCalcBasis ?? null,
+        propertyAssetId: propertyLink?.propertyAssetId ?? null,
+        propertyAssetAccountId: propertyLink?.accountId ?? null,
         fundSourceEntryId: record.fundSourceEntryId ?? null,
         fundUnits: record.fundUnits ? toNumber(record.fundUnits) : null,
         fundFee: record.fundFee ? toNumber(record.fundFee) : null,
@@ -2033,6 +2207,7 @@ export async function GET(req: Request) {
             }
           : null,
         source: record.source,
+        ...bondContext,
         ...(linkedFundTransaction ? {
           date: formatDateUtc(linkedFundTransaction.applyDate),
           amount: signedFundTransactionAmount(linkedFundTransaction),
@@ -2068,6 +2243,7 @@ export async function GET(req: Request) {
         ...buildEntryBusinessLinkSummary(record),
         ...(linkedWealthTransaction ? linkedWealthDetailFields(record, linkedWealthTransaction) : {}),
         ...(linkedStockTransaction ? linkedStockDetailFields(linkedStockTransaction) : {}),
+        ...(linkedExchangeFundTransaction ? linkedExchangeFundDetailFields(linkedExchangeFundTransaction) : {}),
         attachments: mapEntryAttachments(record),
         entryTags: mapEntryTags(record),
         linkedCandidateEntries: await getFundLinkCandidateEntries(linkedFundCandidateSeed ?? record, hidFilter.householdId),
@@ -2318,12 +2494,179 @@ export async function GET(req: Request) {
       : [];
     const linkedFundById = new Map(pageLinkedFundRows.map((row) => [row.id, row]));
 
+    // 债券/逆回购存单上下文（与单条详情同一份）：列表行要带 `bondInstrumentKind`，
+    // 否则明细里点逆回购借出的「编辑」会被当成普通债券，弹出债券窗。
+    // 只对当前页里确实是债券的行查一次，回款状态再按存单 id 批量取一次。
+    const pageBondEntryIds = pagedEntries
+      .filter((entry) => entry.fundProductType === "bond")
+      .map((entry) => entry.id);
+    // 借出腿与回款腿都是存单行（回款行的 cashEntryId 指向自己），一起查出来；
+    // 回款行再按 sourceBondTransactionId 找原存单，编辑仍落到借出腿。
+    const pageBondRows = pageBondEntryIds.length > 0
+      ? await prisma.bondTransaction.findMany({
+          where: {
+            householdId: hidFilter.householdId,
+            cashEntryId: { in: pageBondEntryIds },
+            deletedAt: null,
+          },
+          select: {
+            id: true,
+            accountId: true,
+            cashEntryId: true,
+            cashAccountId: true,
+            productName: true,
+            instrumentKind: true,
+            action: true,
+            termDays: true,
+            maturityDate: true,
+            sourceBondTransactionId: true,
+            grossAmount: true,
+          },
+        })
+      : [];
+    const pageBondBuyRows = pageBondRows.filter((row) => row.action === FundSubtype.buy);
+    const pageBondRedeemRows = pageBondRows.filter(
+      (row) => row.action === FundSubtype.redeem && row.sourceBondTransactionId,
+    );
+    const pageBondSourceLotIds = Array.from(
+      new Set(pageBondRedeemRows.map((row) => row.sourceBondTransactionId as string)),
+    );
+    const pageBondSourceLotRows = pageBondSourceLotIds.length > 0
+      ? await prisma.bondTransaction.findMany({
+          where: { id: { in: pageBondSourceLotIds }, householdId: hidFilter.householdId, deletedAt: null },
+          select: {
+            id: true,
+            accountId: true,
+            cashEntryId: true,
+            cashAccountId: true,
+            productName: true,
+            instrumentKind: true,
+            termDays: true,
+            maturityDate: true,
+            grossAmount: true,
+          },
+        })
+      : [];
+    const pageBondSourceLotById = new Map(pageBondSourceLotRows.map((row) => [row.id, row]));
+    const pageBondRedeemedLotIds = pageBondBuyRows.length > 0
+      ? new Set(
+          (await prisma.bondTransaction.findMany({
+            where: {
+              householdId: hidFilter.householdId,
+              sourceBondTransactionId: { in: pageBondBuyRows.map((row) => row.id) },
+              action: FundSubtype.redeem,
+              deletedAt: null,
+            },
+            select: { sourceBondTransactionId: true },
+          }))
+            .map((row) => row.sourceBondTransactionId)
+            .filter((id): id is string => !!id),
+        )
+      : new Set<string>();
+    const pageBondContextByCashEntryId = new Map<string, {
+      lotId: string;
+      cashEntryId: string;
+      stockAccountId: string | null;
+      cashAccountId: string | null;
+      productName: string | null;
+      instrumentKind: string | null;
+      termDays: number | null;
+      maturityDate: Date | null;
+      redeemed: boolean;
+      bondPrincipalAmount: number | null;
+      sourceBondTransactionId: string | null;
+      businessTransactionId: string;
+    }>();
+    for (const row of pageBondBuyRows) {
+      if (!row.cashEntryId) continue;
+      pageBondContextByCashEntryId.set(row.cashEntryId, {
+        lotId: row.id,
+        cashEntryId: row.cashEntryId,
+        stockAccountId: row.accountId ?? null,
+        cashAccountId: row.cashAccountId ?? null,
+        productName: row.productName ?? null,
+        instrumentKind: row.instrumentKind ?? null,
+        termDays: row.termDays ?? null,
+        maturityDate: row.maturityDate ?? null,
+        redeemed: pageBondRedeemedLotIds.has(row.id),
+        bondPrincipalAmount: toNumber(row.grossAmount),
+        sourceBondTransactionId: row.instrumentKind === "repo" ? null : (row.sourceBondTransactionId ?? null),
+        businessTransactionId: row.id,
+      });
+    }
+    for (const row of pageBondRedeemRows) {
+      const lot = pageBondSourceLotById.get(row.sourceBondTransactionId as string);
+      if (!lot || !row.cashEntryId || !lot.cashEntryId || lot.instrumentKind !== "repo") continue;
+      pageBondContextByCashEntryId.set(row.cashEntryId, {
+        lotId: lot.id,
+        cashEntryId: lot.cashEntryId,
+        stockAccountId: lot.accountId ?? null,
+        cashAccountId: lot.cashAccountId ?? null,
+        productName: lot.productName ?? null,
+        instrumentKind: lot.instrumentKind ?? null,
+        termDays: lot.termDays ?? null,
+        maturityDate: lot.maturityDate ?? null,
+        redeemed: true,
+        bondPrincipalAmount: toNumber(lot.grossAmount),
+        sourceBondTransactionId: null,
+        businessTransactionId: lot.id,
+      });
+    }
+    for (const row of pageBondRows) {
+      if (!row.cashEntryId || pageBondContextByCashEntryId.has(row.cashEntryId)) continue;
+      pageBondContextByCashEntryId.set(row.cashEntryId, {
+        lotId: row.id,
+        cashEntryId: row.cashEntryId,
+        stockAccountId: row.accountId ?? null,
+        cashAccountId: row.cashAccountId ?? null,
+        productName: row.productName ?? null,
+        instrumentKind: row.instrumentKind ?? null,
+        termDays: row.termDays ?? null,
+        maturityDate: row.maturityDate ?? null,
+        redeemed: row.action === FundSubtype.redeem,
+        bondPrincipalAmount: toNumber(row.grossAmount),
+        sourceBondTransactionId: row.sourceBondTransactionId ?? null,
+        businessTransactionId: row.id,
+      });
+    }
+    // 备注给存单借出腿自己的（回款行的「到期自动回款」不能回填到存单）。
+    const pageBondLendEntryIds = Array.from(
+      new Set(Array.from(pageBondContextByCashEntryId.values()).map((context) => context.cashEntryId)),
+    );
+    const pageBondLendNoteById = new Map(
+      (pageBondLendEntryIds.length > 0
+        ? await prisma.txRecord.findMany({
+            where: { id: { in: pageBondLendEntryIds } },
+            select: { id: true, note: true },
+          })
+        : []
+      ).map((row) => [row.id, row.note ?? ""]),
+    );
+    const pageEntryIds = pagedEntries.map((entry) => entry.id);
+    const pagePropertyLinkByCashEntryId = new Map(
+      (pageEntryIds.length > 0
+        ? await prisma.propertyTransaction.findMany({
+            where: {
+              householdId: hidFilter.householdId,
+              cashEntryId: { in: pageEntryIds },
+              deletedAt: null,
+            },
+            select: { cashEntryId: true, accountId: true, propertyAssetId: true },
+          })
+        : []
+      )
+        .filter((row): row is { cashEntryId: string; accountId: string; propertyAssetId: string } => !!row.cashEntryId)
+        .map((row) => [row.cashEntryId, row]),
+    );
+
     const entries = pagedEntries.map((e) => {
       const linkedWealthId = linkedWealthTransactionIdOf(e);
       const linkedWealth = linkedWealthId ? linkedWealthById.get(linkedWealthId) ?? null : null;
       const linkedFundId = linkedFundTransactionIdOf(e);
       const linkedFund = linkedFundId ? linkedFundById.get(linkedFundId) ?? null : null;
       const linkedStockTransaction = linkedStockTransactionOf(e);
+      const linkedExchangeFundTransaction = linkedExchangeFundTransactionOf(e);
+      const bondContext = pageBondContextByCashEntryId.get(e.id) ?? null;
       return ({
       id: e.id,
       date: formatDateUtc(e.date),
@@ -2389,6 +2732,11 @@ export async function GET(req: Request) {
       depositAnnualRate: e.depositAnnualRate ? toNumber(e.depositAnnualRate) : null,
       depositInterest: e.depositInterest ? toNumber(e.depositInterest) : null,
       depositSourceEntryId: e.depositSourceEntryId ?? null,
+      depositMaturityAction: e.depositMaturityAction ?? null,
+      depositInterestPayoutFrequency: e.depositInterestPayoutFrequency ?? null,
+      depositInterestCalcBasis: e.depositInterestCalcBasis ?? null,
+      propertyAssetId: pagePropertyLinkByCashEntryId.get(e.id)?.propertyAssetId ?? null,
+      propertyAssetAccountId: pagePropertyLinkByCashEntryId.get(e.id)?.accountId ?? null,
       fundSourceEntryId: e.fundSourceEntryId ?? null,
       fundUnits: e.fundUnits ? toNumber(e.fundUnits) : null,
       fundFee: e.fundFee ? toNumber(e.fundFee) : null,
@@ -2404,10 +2752,30 @@ export async function GET(req: Request) {
       installmentSourceType: e.CreditCardInstallmentPlan?.sourceType ?? null,
       installmentSourceStatementMonth: e.CreditCardInstallmentPlan?.sourceStatementMonth ?? null,
       source: e.source,
+      ...(bondContext ? {
+        bondInstrumentKind: bondContext.instrumentKind,
+        bondTransactionId: bondContext.lotId,
+        bondEditEntryId: bondContext.cashEntryId,
+        bondStockAccountId: bondContext.stockAccountId,
+        bondCashAccountId: bondContext.cashAccountId,
+        bondUserNote: bondContext.instrumentKind === "repo"
+          ? stripRepoNotePrefix(
+              pageBondLendNoteById.get(bondContext.cashEntryId) ?? "",
+              bondContext.productName,
+            )
+          : null,
+        bondRedeemed: bondContext.redeemed,
+        bondTermDays: bondContext.termDays,
+        bondMaturityDate: bondContext.maturityDate ? formatDateUtc(bondContext.maturityDate) : null,
+        bondPrincipalAmount: bondContext.bondPrincipalAmount,
+        sourceBondTransactionId: bondContext.sourceBondTransactionId,
+        businessTransactionId: bondContext.businessTransactionId,
+      } : {}),
       ...buildEntryBusinessLinkSummary(e),
       ...(linkedWealth ? linkedWealthDetailFields(e, linkedWealth) : {}),
       ...(!linkedWealth && linkedFund ? linkedFundDetailFields(e, linkedFund) : {}),
       ...(linkedStockTransaction ? linkedStockDetailFields(linkedStockTransaction) : {}),
+      ...(linkedExchangeFundTransaction ? linkedExchangeFundDetailFields(linkedExchangeFundTransaction) : {}),
       attachments: mapEntryAttachments(e),
       entryTags: mapEntryTags(e),
     });
@@ -2494,10 +2862,8 @@ export async function POST(req: Request) {
       ? tagIdsRaw.filter((id): id is string => typeof id === "string" && id.length > 0)
       : [];
 
-    const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-    const postedAt = type === "expense" || type === "income" || type === "transfer"
-      ? (toDateOrNull(body.postedAt) ?? date)
-      : null;
+    const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
+    const postedAt = resolvePostedAtUtc(date, toDateOrNull(body.postedAt));
     const { householdId } = ctx;
 
     // Accounts involved in this transaction: used to track usage frequency so
@@ -2540,7 +2906,7 @@ export async function POST(req: Request) {
           resolveCategorySnapshot(tx, householdId, { categoryId, categoryName, type: "advance" }),
         ]);
         if (!acc) throw new Error("账户不存在");
-        if (!isAdvanceFundingAccount(acc)) throw new Error("贷款、定期存款、基金资金、股票资金和基金/理财账户不参与代付记账");
+        if (!isAdvanceFundingAccount(acc)) throw new Error("贷款、定期存款、基金/股票持仓和理财账户不能用于代付记账");
         const resolvedAdvance = await resolveOrCreateAdvanceAccount(tx, {
           householdId,
           cashAccountId: acc.id,
@@ -2548,7 +2914,7 @@ export async function POST(req: Request) {
           preferredAccountId: preferredAdvanceAccountId,
         });
         const transfer = resolveAdvanceTransfer({ amount: amountRaw, cashAccount: acc, advanceAccount: resolvedAdvance.account });
-        const statementMonth = statementMonthForTransfer(date, transfer.fromAccount, transfer.toAccount);
+        const statementMonth = transferEntryStatementMonth(date, transfer.fromAccount, transfer.toAccount);
         const created = await tx.txRecord.create({
           data: {
             householdId,
@@ -2588,34 +2954,20 @@ export async function POST(req: Request) {
           tx.account.findUnique({ where: { id: toAccountId }, include: { Institution: true } }),
         ]);
         if (!fromAcc || !toAcc) throw new Error("账户不存在");
-        const fromIsLiability = isLoanOrSettlementAccountKind(fromAcc.kind);
-        const toIsLiability = isLoanOrSettlementAccountKind(toAcc.kind);
-        const liabilitySideCount = Number(fromIsLiability) + Number(toIsLiability);
-        if (liabilitySideCount === 2) {
-          throw new Error("往来款账户之间不能保存为普通转账");
-        }
-        if (entryKind === "liability" && liabilitySideCount !== 1) {
-          throw new Error("往来款账户之间不能保存为普通转账");
-        }
-        const specialCounterparty =
-          liabilitySideCount === 1
-            ? isSpecialCashTargetAccount(fromIsLiability ? toAcc : fromAcc)
-            : isSpecialCashTargetAccount(fromAcc) || isSpecialCashTargetAccount(toAcc);
-        if (specialCounterparty) {
-          throw new Error("基金、存款、贷款和往来款账户不能保存为普通转账，请使用对应的专用记账窗口");
-        }
-        const transferCurrency = resolveSameCurrencyTransfer(fromAcc, toAcc);
-        const liabilityMode = inferTransferLiabilityMode({
-          fromAccount: fromAcc,
-          toAccount: toAcc,
+        const transferValidation = validateTransferAccounts({
+          fromAcc,
+          toAcc,
           entryKind,
-          source: requestedSource,
-          note,
+          existing: requestedSource || note ? { source: requestedSource, note } : null,
         });
+        if (!transferValidation.ok) {
+          throw new DetailValidationError("TRANSFER_ACCOUNTS_NOT_ALLOWED", transferValidation.error);
+        }
+        const { liabilityMode, transferCurrency } = transferValidation;
         const signedTransferAmount = liabilityMode === "collect_in" ? amountAbs : -amountAbs;
-        const transferSource = liabilityMode ? liabilitySourceForMode(liabilityMode) : ORDINARY_TRANSFER_SOURCE;
+        const transferSource = transferSourceFor({ liabilityMode, canPreserveUnchangedSource: false });
 
-        const transferStatementMonth = statementMonthForTransfer(date, fromAcc, toAcc);
+        const transferStatementMonth = transferEntryStatementMonth(date, fromAcc, toAcc);
         const transferCategory = liabilityMode
           ? await ensureSettlementTransferCategory(tx, householdId)
           : isCreditCardRepaymentTransfer({
@@ -2669,6 +3021,7 @@ export async function POST(req: Request) {
     } else if (type === "expense") {
       const accountId = String(body.accountId ?? "").trim();
       const categoryId = String(body.categoryId ?? "").trim();
+      const categoryName = String(body.categoryName ?? "").trim();
       const counterpartyInstitution = counterpartyInstitutionId
         ? await prisma.institution.findFirst({
             where: { id: counterpartyInstitutionId, householdId, type: { in: [...INCOME_EXPENSE_INSTITUTION_TYPES] } },
@@ -2681,20 +3034,14 @@ export async function POST(req: Request) {
       await prisma.$transaction(async (tx) => {
         const [acc, cat] = await Promise.all([
           tx.account.findUnique({ where: { id: accountId }, include: { Institution: true } }),
-          resolveCategorySnapshot(tx, householdId, { categoryId, type: "expense" }),
+          resolveCategorySnapshot(tx, householdId, { categoryId, categoryName, type: "expense" }),
         ]);
         if (!acc) throw new Error("账户不存在");
-        if (!isIncomeExpensePostingAccount(acc)) {
-          // 存款账户参与收支（2026-09-18）：分类白名单内放行（支出=存款手续费/利息支出）。
-          if (!isDepositAccount(acc) || !isDepositPostingCategoryAllowed(cat?.name ?? null, "expense")) {
-            throw new Error("贷款、定期存款、基金资金、股票资金和基金/理财账户不参与收支记账");
-          }
+        if (!isIncomeExpensePostingAllowed(acc, cat?.name ?? null, "expense")) {
+          throw new Error("贷款、定期存款、基金/股票持仓和理财账户不能用于普通收支记账");
         }
 
-        const statementMonth =
-          (acc.kind === AccountKind.bank_credit || acc.kind === AccountKind.loan) && acc.billingDay
-            ? toStatementMonth(creditBillEffectiveDate({ type, date, postedAt }) ?? date, acc.billingDay, acc.billingDayTxPeriod)
-            : null;
+        const statementMonth = plainEntryStatementMonth(acc, type, date, postedAt);
         const duplicate = await findRecentManualTransactionDuplicate(tx, {
           householdId,
           type: TransactionType.expense,
@@ -2740,6 +3087,7 @@ export async function POST(req: Request) {
     } else if (type === "income") {
       const accountId = String(body.accountId ?? "").trim();
       const categoryId = String(body.categoryId ?? "").trim();
+      const categoryName = String(body.categoryName ?? "").trim();
       const depositLotId = String(body.depositSourceEntryId ?? "").trim();
       if (depositLotId && (!accountId || !(await depositLotBelongsToAccount({ householdId, accountId, lotId: depositLotId })))) {
         return NextResponse.json(
@@ -2768,7 +3116,7 @@ export async function POST(req: Request) {
       await prisma.$transaction(async (tx) => {
         const [acc, cat, incomeLot] = await Promise.all([
           accountId ? tx.account.findUnique({ where: { id: accountId }, include: { Institution: true } }) : Promise.resolve(null),
-          resolveCategorySnapshot(tx, householdId, { categoryId, type: "income" }),
+          resolveCategorySnapshot(tx, householdId, { categoryId, categoryName, type: "income" }),
           depositLotId
             ? tx.txRecord.findUnique({ where: { id: depositLotId }, select: { currency: true } })
             : Promise.resolve(null),
@@ -2781,15 +3129,9 @@ export async function POST(req: Request) {
           ? normalizeCurrency(incomeLot.currency)
           : acc ? normalizeCurrency(acc.currency) : undefined;
 
-        const statementMonth =
-          acc && (acc.kind === AccountKind.bank_credit || acc.kind === AccountKind.loan) && acc.billingDay
-            ? toStatementMonth(creditBillEffectiveDate({ type, date, postedAt }) ?? date, acc.billingDay, acc.billingDayTxPeriod)
-            : null;
-        if (acc && !isIncomeExpensePostingAccount(acc)) {
-          // 存款账户参与收支（2026-09-18）：分类白名单内放行（收入=存款利息）。
-          if (!isDepositAccount(acc) || !isDepositPostingCategoryAllowed(cat?.name ?? null, "income")) {
-            throw new Error("贷款、定期存款、基金资金、股票资金和基金/理财账户不参与收支记账");
-          }
+        const statementMonth = plainEntryStatementMonth(acc, type, date, postedAt);
+        if (acc && !isIncomeExpensePostingAllowed(acc, cat?.name ?? null, "income")) {
+          throw new Error("贷款、定期存款、基金/股票持仓和理财账户不能用于普通收支记账");
         }
         if (acc) {
           const duplicate = await findRecentManualTransactionDuplicate(tx, {
@@ -2811,6 +3153,7 @@ export async function POST(req: Request) {
           householdId,
           type: TransactionType.income,
           date,
+          postedAt,
           amount: amountRaw,
           account: acc,
           category: cat,
@@ -2860,8 +3203,8 @@ export async function POST(req: Request) {
       const refundDateStr = String(body.refundDate ?? "").trim();
       const depositSourceEntryId = String(body.depositSourceEntryId ?? "").trim() || null;
       const cashAccountIdInput = String(body.cashAccountId ?? "").trim() || null;
-      const fundConfirmDate = fundConfirmDateStr ? new Date(fundConfirmDateStr) : null;
-      const fundArrivalDate = fundArrivalDateStr ? new Date(fundArrivalDateStr) : null;
+      const fundConfirmDate = fundConfirmDateStr ? parseDateTimeInputToUtc(fundConfirmDateStr) : null;
+      const fundArrivalDate = fundArrivalDateStr ? parseDateTimeInputToUtc(fundArrivalDateStr) : null;
       const fundArrivalAmount = fundArrivalAmountRaw > 0 ? fundArrivalAmountRaw : null;
       const refundAmount = refundAmountRaw > 0 ? Math.abs(refundAmountRaw) : null;
       const refundDate = refundDateStr ? dateFromYmd(refundDateStr) : null;
@@ -2928,11 +3271,16 @@ export async function POST(req: Request) {
           : isDividendReinvest
             ? "dividend"
             : (String(body.source ?? "manual").trim() || "manual");
-      const finalFundSubtype: FundSubtype = isDividendReinvest ? FundSubtype.buy : fundSubtypeValue;
+      let finalFundSubtype: FundSubtype = isDividendReinvest ? FundSubtype.buy : fundSubtypeValue;
       const isInsurance = sourceValue === "insurance";
       const insuranceActionForEntry = isInsurance
-        ? (redeemLike ? "refund" : normalizeInsuranceAction(body.insuranceAction, "premium"))
+        ? normalizeInsuranceAction(body.insuranceAction, redeemLike ? "refund" : "premium")
         : null;
+      const insuranceCashInAction =
+        isInsurance && (insuranceActionForEntry === "refund" || insuranceActionForEntry === "dividend" || insuranceActionForEntry === "maturity");
+      if (isInsurance) {
+        finalFundSubtype = insuranceCashInAction ? FundSubtype.redeem : FundSubtype.buy;
+      }
       if (!accountId && fundProductType !== "deposit" && fundProductType !== "wealth" && fundProductType !== "advisor" && !isInsurance) {
         return NextResponse.json({ ok: false, code: "ACCOUNT_REQUIRED", error: "请选择账户" }, { status: 400 });
       }
@@ -3044,6 +3392,14 @@ export async function POST(req: Request) {
           }
           if (!insuranceProduct) throw new Error("请选择保险产品");
           if (!insuranceProduct) throw new Error("保险产品不存在");
+          if (
+            insuranceActionForEntry &&
+            !isInsuranceActionAllowedForProduct(insuranceActionForEntry, {
+              productType: insuranceProduct.productType,
+            })
+          ) {
+            throw new DetailValidationError("INSURANCE_ACTION_NOT_ALLOWED", "该保单类型不支持此操作");
+          }
           if (!insuranceProduct.ownerGroupId) throw new Error("该保险产品缺少投保人");
           if (resolvedOwnerGroupId && resolvedOwnerGroupId !== insuranceProduct.ownerGroupId) throw new Error("投保人与保险产品不一致");
           resolvedInsuranceProductName = insuranceProduct.name;
@@ -3292,7 +3648,7 @@ export async function POST(req: Request) {
         let cashFlowDate = date;
         let signedAmount: number;
 
-        if (redeemLike) {
+        if (redeemLike || insuranceCashInAction) {
           signedAmount = fundArrivalAmount ?? Math.max(0, amountAbs + (depositInterest ?? 0) - (fundFee ?? 0));
           cashFlowAmount = signedAmount;
           cashFlowDate = fundArrivalDate ?? date;
@@ -3460,8 +3816,8 @@ export async function POST(req: Request) {
               fundConfirmDate: isMetalProduct ? undefined : computedConfirmDate ?? undefined,
               fundArrivalDate: isMetalProduct ? undefined : computedArrivalDate ?? undefined,
               fundArrivalAmount: fundArrivalAmount ?? undefined,
-              note: note || (isInsurance && finalFundSubtype === FundSubtype.buy && !redeemLike
-                ? `${insuranceActionForEntry === "additional_premium" ? "保全缴费" : "保险缴费"}：${entryFundName}`
+              note: note || (isInsurance && !insuranceCashInAction && finalFundSubtype === FundSubtype.buy
+                ? `${insuranceActionForEntry === "additional_premium" ? "追加保费" : insuranceActionForEntry === "renewal" ? "保险续保" : "保险缴费"}：${entryFundName}`
                 : undefined),
               householdId,
             },
@@ -3521,6 +3877,17 @@ export async function POST(req: Request) {
             businessEntryId: created.id,
             cashEntryId: createdCashEntryId,
           });
+          if (
+            isInsurance &&
+            insuranceProductId &&
+            (insuranceActionForEntry === "refund" || insuranceActionForEntry === "maturity")
+          ) {
+            await applyInsuranceTerminalPolicyStatus(tx, {
+              householdId,
+              insuranceProductId,
+              action: insuranceActionForEntry,
+            });
+          }
           if (
             finalFundSubtype === FundSubtype.buy &&
             sourceValue !== "insurance" &&
@@ -3767,6 +4134,15 @@ export async function PUT(req: Request) {
     if (!entryId && !(type === "investment" && (productType === "wealth" || productType === "advisor" || productType === "bond") && businessTransactionId)) {
       return NextResponse.json({ ok: false, code: "MISSING_ID", error: "缺少 id" }, { status: 400 });
     }
+    if (entryId) {
+      const lockedEntry = await prisma.txRecord.findFirst({
+        where: { id: entryId, householdId: ctx.householdId },
+        select: { reconciledAt: true },
+      });
+      if (lockedEntry?.reconciledAt != null) {
+        return NextResponse.json({ ok: false, code: "ENTRY_RECONCILED", error: "该记录已对账锁定，需先解除对账才能修改" }, { status: 409 });
+      }
+    }
 
     // 编辑前快照：只改备注/分类/标签/往来对象时账单口径没有变化，稍后可以跳过
     // 该卡 140+ 期账单重算（见文件末尾的 invalidate 调用）。
@@ -3788,10 +4164,6 @@ export async function PUT(req: Request) {
       ? tagIdsRaw.filter((id): id is string => typeof id === "string" && id.length > 0)
       : [];
 
-    const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-    const postedAt = type === "expense" || type === "income" || type === "transfer"
-      ? (toDateOrNull(body.postedAt) ?? date)
-      : null;
     const earlyFundSubtypeForEdit = String(body.fundSubtype ?? body.subtype ?? "").trim();
     const earlyFundUnitsForEdit = parseMoney(body.fundUnits);
     const allowsZeroAmountInvestmentEdit =
@@ -3815,6 +4187,20 @@ export async function PUT(req: Request) {
           select: BALANCE_ENTRY_SELECT,
         })
       : null;
+    // An edit form only knows calendar days; a date-only value that keeps the
+    // same day must not wipe an imported clock time, otherwise same-day order
+    // silently changes on every unrelated edit.
+    const date = preserveTimeOfDayUtc(
+      parseDateTimeInputToUtc(dateStr) ?? new Date(),
+      previousBalanceEntry?.date ?? null,
+    );
+    const parsedPostedAt = toDateOrNull(body.postedAt);
+    const postedAt = resolvePostedAtUtc(
+      date,
+      parsedPostedAt
+        ? preserveTimeOfDayUtc(parsedPostedAt, previousBalanceEntry?.postedAt ?? null)
+        : null,
+    );
     const balanceChangesToApply = new Map<string, EntryBalanceChange>();
     if (entryId) {
       balanceChangesToApply.set(entryId, previousBalanceEntry
@@ -3908,55 +4294,20 @@ export async function PUT(req: Request) {
           });
           if (!linkedLot) throw new Error("DEPOSIT_LOT_NOT_FOUND");
         }
-        const fromIsLiability = isLoanOrSettlementAccountKind(fromAcc.kind);
-        const toIsLiability = isLoanOrSettlementAccountKind(toAcc.kind);
-        const liabilitySideCount = Number(fromIsLiability) + Number(toIsLiability);
-        if (liabilitySideCount === 2) {
-          throw new Error("往来款账户之间不能保存为普通转账");
-        }
-        if (entryKind === "liability" && liabilitySideCount !== 1) {
-          throw new Error("往来款账户之间不能保存为普通转账");
-        }
-        const liabilityMode = inferTransferLiabilityMode({
-          fromAccount: fromAcc,
-          toAccount: toAcc,
+        const transferValidation = validateTransferAccounts({
+          fromAcc,
+          toAcc,
           entryKind,
-          source: entry.source,
-          note: entry.note,
+          existing: entry,
+          transferAccountsUnchanged,
         });
-        const canPreserveUnchangedSource =
-          transferAccountsUnchanged &&
-          !entryKind &&
-          !liabilityMode &&
-          !!entry.source &&
-          entry.source !== "manual" &&
-          !entry.source.startsWith("liability_");
-        const specialCounterparty =
-          liabilitySideCount === 1
-            ? isSpecialCashTargetAccount(fromIsLiability ? toAcc : fromAcc)
-            : isSpecialCashTargetAccount(fromAcc) || isSpecialCashTargetAccount(toAcc);
-        if (specialCounterparty && !canPreserveUnchangedSource) {
-          throw new Error("基金、存款、贷款和往来款账户不能保存为普通转账，请使用对应的专用记账窗口");
+        if (!transferValidation.ok) {
+          throw new DetailValidationError("TRANSFER_ACCOUNTS_NOT_ALLOWED", transferValidation.error);
         }
-        const transferCurrency = resolveSameCurrencyTransfer(fromAcc, toAcc);
-        const entryHadLiabilitySemantics =
-          String(entry.source ?? "").startsWith("liability_") ||
-          (liabilitySideCount === 1 &&
-            (entry.principalAmount != null ||
-              Math.abs(toNumber(entry.interestAmount)) > 0.005 ||
-              Math.abs(toNumber(entry.feeAmount)) > 0.005));
-        if (
-          !liabilityMode &&
-          entryHadLiabilitySemantics &&
-          (Math.abs(toNumber(entry.interestAmount)) > 0.005 ||
-            Math.abs(toNumber(entry.feeAmount)) > 0.005 ||
-            Math.abs(toNumber(entry.realizedProfit)) > 0.005)
-        ) {
-          throw new Error("有利息或手续费的借入借出记录不能直接改为普通转账");
-        }
+        const { liabilityMode, transferCurrency, canPreserveUnchangedSource } = transferValidation;
         const signedTransferAmount = liabilityMode === "collect_in" ? amountAbs : -amountAbs;
 
-        const transferStatementMonth = statementMonthForTransfer(date, fromAcc, toAcc);
+        const transferStatementMonth = transferEntryStatementMonth(date, fromAcc, toAcc);
         const transferCategory = liabilityMode
           ? await ensureSettlementTransferCategory(tx, householdId)
           : isCreditCardRepaymentTransfer({
@@ -3987,42 +4338,18 @@ export async function PUT(req: Request) {
             note: String(body.noteScope ?? "").trim() === "toNote" ? (entry.note ?? null) : (note || null),
             toNote: String(body.noteScope ?? "").trim() === "toNote" ? (toNote || null) : ((toNote || note) || null),
             currency: transferCurrency,
-            source: liabilityMode
-              ? liabilitySourceForMode(liabilityMode)
-              : canPreserveUnchangedSource
-                ? entry.source
-                : ORDINARY_TRANSFER_SOURCE,
-            fundCode: null,
-            fundName: null,
-            fundProductType: null,
-            fundSubtype: null,
-            fundUnits: null,
-            fundNav: null,
-            fundFee: null,
-            fundConfirmDate: null,
-            fundArrivalDate: null,
-            fundArrivalAmount: null,
-            fundSourceEntryId: null,
-            wealthProductId: null,
-            depositAnnualRate: null,
-            depositInterest: null,
+            source: transferSourceFor({
+              liabilityMode,
+              canPreserveUnchangedSource,
+              existingSource: entry.source,
+            }),
+            ...plainEntryClearedFields(),
             depositSourceEntryId: transferAccountsUnchanged
               ? (bodyHasDepositLot ? (bodyDepositLotId || null) : entry.depositSourceEntryId)
               : null,
-            metalTypeId: null,
-            metalTypeName: null,
-            metalUnitId: null,
-            metalUnitName: null,
-            metalQuantity: null,
-            metalUnitPrice: null,
-            metalFee: null,
-            insuranceProductId: null,
-            insuranceAction: null,
-            insuranceProductName: null,
             principalAmount: liabilityMode ? amountAbs : null,
             interestAmount: liabilityMode ? 0 : null,
             feeAmount: liabilityMode ? 0 : null,
-            realizedProfit: null,
           },
         });
         return;
@@ -4063,13 +4390,16 @@ export async function PUT(req: Request) {
     const cashReceivingLike = redeemLike || isDividendCash || isBuyFailedRefund;
     const isInsuranceEdit = sourceValue === "insurance";
     const insuranceActionForEdit = isInsuranceEdit
-      ? (redeemLike
-          ? "refund"
-          : normalizeInsuranceAction(
-              body.insuranceAction,
-              entry.insuranceAction === "additional_premium" ? "additional_premium" : "premium",
-            ))
+      ? normalizeInsuranceAction(
+          body.insuranceAction,
+          normalizeInsuranceAction(
+            entry.insuranceAction,
+            redeemLike ? "refund" : "premium",
+          ),
+        )
       : null;
+    const insuranceCashInEdit =
+      isInsuranceEdit && (insuranceActionForEdit === "refund" || insuranceActionForEdit === "dividend" || insuranceActionForEdit === "maturity");
 
     let investAcc = isInsuranceEdit && !accountIdFormData
       ? null
@@ -4084,6 +4414,15 @@ export async function PUT(req: Request) {
         where: { id: insuranceProductId, householdId },
       });
       if (!insuranceProduct) throw new Error("保险产品不存在");
+      if (
+        insuranceActionForEdit &&
+        insuranceActionForEdit !== entry.insuranceAction &&
+        !isInsuranceActionAllowedForProduct(insuranceActionForEdit, {
+          productType: insuranceProduct.productType,
+        })
+      ) {
+        throw new DetailValidationError("INSURANCE_ACTION_NOT_ALLOWED", "该保单类型不支持此操作");
+      }
       if (!insuranceProduct.ownerGroupId) throw new Error("该保险产品缺少投保人");
       if (ownerGroupIdFromBody && ownerGroupIdFromBody !== insuranceProduct.ownerGroupId) throw new Error("投保人与保险产品不一致");
       resolvedInsuranceProductName = insuranceProduct.name;
@@ -4190,7 +4529,15 @@ export async function PUT(req: Request) {
           if (cashAcc) { cashAccId = cashAcc.id; cashAccName = cashAcc.name; cashAccCurrency = cashAcc.currency; }
         }
         if (!cashAccId && !isDividendReinvest) {
-          if (redeemLike) {
+          if (isInsuranceEdit) {
+            // 保险 TxRecord 口径：accountId = 资金账户，toAccountId = 保险账户；
+            // 兼容历史上方向相反的旧行：挑不是保险账户的那一侧当资金账户。
+            for (const candidateId of [entry.accountId, entry.toAccountId]) {
+              if (!candidateId || candidateId === investAcc.id) continue;
+              const acc = await tx.account.findUnique({ where: { id: candidateId } });
+              if (acc) { cashAccId = acc.id; cashAccName = acc.name; cashAccCurrency = acc.currency; break; }
+            }
+          } else if (redeemLike) {
             if (entry.toAccountId) {
               const acc = await tx.account.findUnique({ where: { id: entry.toAccountId } });
               if (acc) { cashAccId = acc.id; cashAccName = acc.name; cashAccCurrency = acc.currency; }
@@ -4218,7 +4565,14 @@ export async function PUT(req: Request) {
         const depositSourceEntryId = String(body.depositSourceEntryId ?? "").trim() || null;
         const fundFee = hasFundFee ? parseMoney(body.fundFee) : toNumber(entry.fundFee);
 
-        if (cashReceivingLike) {
+        if (isInsuranceEdit) {
+          // 保险 TxRecord 统一：accountId = 资金账户，toAccountId = 保险账户。
+          recordAccountId = cashAccId ?? investAcc.id;
+          recordAccountName = cashAccName ?? investAcc.name;
+          recordToAccountId = investAcc.id;
+          recordToAccountName = investAcc.name;
+          signedAmount = insuranceCashInEdit ? amountAbs : -amountAbs;
+        } else if (cashReceivingLike) {
           recordAccountId = investAcc.id;
           recordAccountName = investAcc.name;
           recordToAccountId = cashAccId ?? investAcc.id;
@@ -4398,7 +4752,11 @@ export async function PUT(req: Request) {
               ? (resolvedInsuranceProductName ?? entry.insuranceProductName ?? entry.fundName)
               : entry.insuranceProductName,
             fundProductType: isFundLikeIndependentEdit || isInsuranceEdit ? null : (productType as any) || null,
-            fundSubtype: isFundLikeIndependentEdit ? null : finalFundSubtype,
+            fundSubtype: isFundLikeIndependentEdit
+              ? null
+              : isInsuranceEdit
+                ? (insuranceCashInEdit ? FundSubtype.redeem : FundSubtype.buy)
+                : finalFundSubtype,
             fundConfirmDate: isFundLikeIndependentEdit || isMetalProduct ? null : toDateOrNull(body.fundConfirmDate),
             fundArrivalDate: isFundLikeIndependentEdit || isMetalProduct ? null : toDateOrNull(body.fundArrivalDate),
             fundArrivalAmount: isFundLikeIndependentEdit || isDividendReinvest ? null : parseMoney(body.fundArrivalAmount) || null,
@@ -4410,12 +4768,23 @@ export async function PUT(req: Request) {
             depositSourceEntryId,
             source: sourceValue,
             date,
-            postedAt: null,
+            postedAt,
             type: TransactionType.investment,
             note: note || null,
           },
         });
         newDepositSourceEntryId = depositSourceEntryId;
+        if (
+          isInsuranceEdit &&
+          insuranceProductId &&
+          (insuranceActionForEdit === "refund" || insuranceActionForEdit === "maturity")
+        ) {
+          await applyInsuranceTerminalPolicyStatus(tx, {
+            householdId,
+            insuranceProductId,
+            action: insuranceActionForEdit,
+          });
+        }
 
         if (
           !isFundLikeIndependentEdit &&
@@ -4611,7 +4980,7 @@ return;
           resolveCategorySnapshot(tx, householdId, { categoryId, type: "advance" }),
         ]);
         if (!acc) throw new Error("账户不存在");
-        if (!isAdvanceFundingAccount(acc)) throw new Error("贷款、定期存款、基金资金、股票资金和基金/理财账户不参与代付记账");
+        if (!isAdvanceFundingAccount(acc)) throw new Error("贷款、定期存款、基金/股票持仓和理财账户不能用于代付记账");
         const resolvedAdvance = await resolveOrCreateAdvanceAccount(tx, {
           householdId,
           cashAccountId: acc.id,
@@ -4620,7 +4989,7 @@ return;
         });
         advanceAccountId = resolvedAdvance.account.id;
         const transfer = resolveAdvanceTransfer({ amount: amountRaw, cashAccount: acc, advanceAccount: resolvedAdvance.account });
-        const statementMonth = statementMonthForTransfer(date, transfer.fromAccount, transfer.toAccount);
+        const statementMonth = transferEntryStatementMonth(date, transfer.fromAccount, transfer.toAccount);
         await tx.txRecord.update({
           where: { id: entryId },
           data: {
@@ -4635,7 +5004,7 @@ return;
             counterpartyInstitutionName: resolvedAdvance.objectName,
             statementMonth,
             date,
-            postedAt: null,
+            postedAt,
             type: TransactionType.transfer,
             source: "advance",
             note: note || transfer.defaultNote,
@@ -4681,14 +5050,12 @@ return;
       if (type === "income" && bodyHasDepositLot && !bodyDepositLotId && isDepositAccount(acc)) {
         throw new Error("Deposit account income must be linked to a deposit lot");
       }
-      if (!isIncomeExpensePostingAccount(acc)) {
-        // 存款账户参与收支（2026-09-18）：编辑/改挂到存款账户时按分类白名单放行；
-        // 账户没变（编辑利息收入本身）也放行——与既有 09-17 口径一致。
-        const catName = cat?.name ?? categoryName ?? null;
-        const sameAccount = accountId === entry.accountId;
-        if (!isDepositAccount(acc) || (!isDepositPostingCategoryAllowed(catName, type === "income" ? "income" : "expense") && !sameAccount)) {
-          throw new Error("贷款、定期存款、基金资金、股票资金和基金/理财账户不参与收支记账");
-        }
+      // 账户没变时放行（编辑历史记录本身）；改挂账户按创建/批量共用的判定校验，
+      // 存款账户在分类白名单内同样放行。
+      const incomeExpenseCategoryName = cat?.name ?? categoryName ?? null;
+      const sameAccount = accountId === entry.accountId;
+      if (!sameAccount && !isIncomeExpensePostingAllowed(acc, incomeExpenseCategoryName, type === "income" ? "income" : "expense")) {
+        throw new Error("贷款、定期存款、基金/股票持仓和理财账户不能用于普通收支记账");
       }
 
       const isFundTransaction = entry.toAccountId && entry.fundProductType;
@@ -4723,10 +5090,7 @@ return;
         }
       }
 
-      const statementMonth =
-        (acc.kind === AccountKind.bank_credit || acc.kind === AccountKind.loan) && acc.billingDay
-          ? toStatementMonth(creditBillEffectiveDate({ type, date, postedAt }) ?? date, acc.billingDay, acc.billingDayTxPeriod)
-          : null;
+      const statementMonth = plainEntryStatementMonth(acc, type, date, postedAt);
 
       // Income currency follows the posting account; deposit interest inherits the
       // certificate currency. Legacy income rows stored no currency, so back-fill it on
@@ -4756,37 +5120,10 @@ return;
           statementMonth,
           toAccountId: null,
           toAccountName: null,
-          fundCode: null,
-          fundName: null,
-          fundProductType: null,
-          fundSubtype: null,
-          fundUnits: null,
-          fundNav: null,
-          fundFee: null,
-          fundConfirmDate: null,
-          fundArrivalDate: null,
-          fundArrivalAmount: null,
-          fundSourceEntryId: null,
-          wealthProductId: null,
-          depositAnnualRate: null,
-          depositInterest: null,
+          ...plainEntryClearedFields(),
           ...(type === "income"
             ? { depositSourceEntryId: bodyHasDepositLot ? (bodyDepositLotId || null) : (entry.depositSourceEntryId ?? null) }
             : { depositSourceEntryId: null }),
-          metalTypeId: null,
-          metalTypeName: null,
-          metalUnitId: null,
-          metalUnitName: null,
-          metalQuantity: null,
-          metalUnitPrice: null,
-          metalFee: null,
-          insuranceProductId: null,
-          insuranceAction: null,
-          insuranceProductName: null,
-          principalAmount: null,
-          interestAmount: null,
-          feeAmount: null,
-          realizedProfit: null,
         },
       });
 

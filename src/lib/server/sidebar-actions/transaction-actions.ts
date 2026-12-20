@@ -35,7 +35,7 @@ import { getHouseholdScope } from "@/lib/server/household-scope";
 import { attachEntryTags, replaceEntryTags } from "@/lib/server/entry-tags";
 import { upsertEntryBusinessCashFlowLink } from "@/lib/server/entry-business-link";
 import { revalidateAfterFundShellChange, revalidateAfterInvestChange, revalidateAfterTxChange } from "@/lib/server/revalidate";
-import { isAdvanceFundingAccount, isDepositAccount, isDepositPostingCategoryAllowed, isIncomeExpensePostingAccount,  isLoanOrSettlementAccountKind, isPureInvestmentAccount, isSpecialCashTargetAccount } from "@/lib/account-kind-utils";
+import { isAdvanceFundingAccount, isDepositAccount, isIncomeExpensePostingAccount, isIncomeExpensePostingAllowed, isLoanOrSettlementAccountKind, isPureInvestmentAccount, isSpecialCashTargetAccount } from "@/lib/account-kind-utils";
 import { inferTransferLiabilityMode, liabilitySourceForMode, ORDINARY_TRANSFER_SOURCE } from "@/lib/liability";
 import { normalizeFundUnitsDecimals, resolveQuantityDecimals, roundFundUnits } from "@/lib/fund/unit-precision";
 import { resolveOrCreateDepositAccount } from "@/lib/server/deposit-account";
@@ -68,7 +68,7 @@ import { findRecentManualTransactionDuplicate } from "@/lib/server/transaction-d
 import { getServerT } from "@/lib/server/i18n";
 import { touchAccountUsage } from "@/lib/server/account-usage";
 import { creditBillEffectiveDate } from "@/lib/credit/billing";
-import { toStatementMonth, toNumber } from "@/lib/date-utils";
+import { parseDateTimeInputToUtc, toStatementMonth, toNumber } from "@/lib/date-utils";
 import { INCOME_EXPENSE_INSTITUTION_TYPES } from "@/lib/institution-rules";
 import {
   isPeriodicDepositInterestPayout,
@@ -260,9 +260,9 @@ function parseMoneyInput(value: FormDataEntryValue | null) {
 }
 
 /**
- * 券 / 包（红包、优惠券）抵扣金额。界面填的「金额」是消费总额，券包是其中被
- * 红包 / 优惠券抵扣的部分；主交易只记实付（总额 − 券包），券包另生成一条 income。
- * 非法值（负数、非数字、大于消费总额）一律按 0 处理，服务端不信任前端。
+ * 券 / 包（红包、优惠券）抵扣金额。界面「金额」格填的是**实付**，券包是独立一栏，
+ * 只用来还原「合计 = 实付 + 券包」；主交易按实付落库，券包另生成一条 income。
+ * 非法值（负数、非数字）一律按 0 处理；合并还款时上限为还款金额（实付 = 还款金额 − 券包）。
  */
 function parseVoucherAmount(rawValue: FormDataEntryValue | null, maxAmountAbs?: number): number {
   const raw = typeof rawValue === "string" ? rawValue.trim() : "";
@@ -277,7 +277,8 @@ function parseVoucherAmount(rawValue: FormDataEntryValue | null, maxAmountAbs?: 
  *
  * 券包是「用户用券少付了现金」：只有当资金从现金账户流向往来款账户时才成立
  * ——借出 lend_out、还款 repay_out、提前还款 prepay_out 三个方向，主交易记实付
- * （总额−券包），对方往来款账户按总额体现（实付 leg + source=voucher 收入 leg）。
+ * （总额−券包），对方往来款账户按总额体现（到达侧按主交易 voucherAmount 补到全额），
+ * source=voucher 收入腿归属资金流出账户。
  *
  * 反方向 borrow_in（借入）/ collect_in（收回借出 / 收款）是资金流回用户现金账户，
  * 用户没有付款，券包不适用，仍按原口径记全额。
@@ -289,7 +290,9 @@ function voucherAppliesToLiabilityMode(mode: ReturnType<typeof inferTransferLiab
 /**
  * 为主交易生成「券 / 包」收入分录（source=voucher）。
  *
- * 收款账户：转账 / 代付是 toAccountId（被转账的账户），纯支出是付款账户自身。
+ * 归属账户：资金流出账户（付款账户），而不是到达账户。券包是付款方得到的抵扣
+ * 收入，收入报表与「全部收支记录」都按 accountId 归到流出账户；到达账户一侧
+ * 仍由主交易的 voucherAmount 体现「实付 + 券包」全额。
  * 这条 income 与主交易同 date / postedAt，用 voucherSourceEntryId 指回主交易，
  * 便于编辑时反查回填；分类用系统分类「红包优惠券」。
  */
@@ -298,8 +301,8 @@ async function createVoucherIncomeEntry(
   args: {
     householdId: string;
     sourceEntryId: string;
-    receivingAccountId: string;
-    receivingAccountName: string;
+    accountId: string;
+    accountName: string;
     voucherAmount: number;
     date: Date;
     postedAt: Date | null;
@@ -313,8 +316,8 @@ async function createVoucherIncomeEntry(
   const category = await ensureDefaultCategory(tx, args.householdId, "income", SYSTEM_VOUCHER_CATEGORY, null, true);
   await tx.txRecord.create({
     data: {
-      accountId: args.receivingAccountId,
-      accountName: args.receivingAccountName,
+      accountId: args.accountId,
+      accountName: args.accountName,
       amount: round2(args.voucherAmount),
       type: TransactionType.income,
       date: args.date,
@@ -341,8 +344,8 @@ async function reconcileVoucherIncomeEntry(
   args: {
     householdId: string;
     sourceEntryId: string;
-    receivingAccountId: string;
-    receivingAccountName: string;
+    accountId: string;
+    accountName: string;
     voucherAmount: number;
     date: Date;
     postedAt: Date | null;
@@ -360,8 +363,8 @@ async function reconcileVoucherIncomeEntry(
     return;
   }
   const data = {
-    accountId: args.receivingAccountId,
-    accountName: args.receivingAccountName,
+    accountId: args.accountId,
+    accountName: args.accountName,
     amount: round2(args.voucherAmount),
     date: args.date,
     postedAt: args.postedAt,
@@ -497,7 +500,7 @@ async function createSplitWealthTransaction(
   householdId: string,
 ): Promise<string | null> {
   const dateStr = String(formData.get("date") ?? "").trim();
-  const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
   const subtypeInput = String(formData.get("subtype") ?? "buy").trim();
   const validSubtypes = Object.values(FundSubtype);
   const subtype: FundSubtype = validSubtypes.includes(subtypeInput as FundSubtype) ? (subtypeInput as FundSubtype) : FundSubtype.buy;
@@ -700,8 +703,8 @@ export async function createTransaction(formData: FormData) {
   // 每期本金拆分（用户逐期调整分期金额）；不提交 = 等额分摊。
   const installmentPrincipalsRaw = formData.get("installmentPrincipals");
 
-  const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-  const postedAt = type === "expense" || type === "income" || type === "transfer" || type === "combined_repay" ? (postedAtInput ?? date) : null;
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
+  const postedAt = postedAtInput ?? date;
   const ctx = await getHouseholdScope();
   const { householdId } = ctx;
   let createdEntryId: string | null = null;
@@ -761,12 +764,14 @@ export async function createTransaction(formData: FormData) {
       if (repayRows.some((row) => row.accountId === targetAccountId)) {
         return { ok: false as const, error: t("sidebar.action.combinedRepaySameAccount") };
       }
-      // 资金账户付的是实付金额 = 还款金额 − 券包（券包部分由被还款账户以红包收入腿入账）。
+      // 资金账户付的是实付金额 = 还款金额 − 券包（券包部分记作流出账户的红包收入腿，
+      // 被还款账户本金仍含券包）。
       if (Math.abs(round2(repayRows.reduce((sum, row) => sum + row.amount, 0)) - paidAmountAbs) > 0.005) {
         return { ok: false as const, error: t("sidebar.action.combinedRepayAmountMismatch") };
       }
 
       const createdIds: string[] = [];
+      const createdOutflowById = new Map<string, { id: string; name: string }>();
       // 同一批的各笔转账共用一个批次 id：被还款账户的明细据此折叠成一行展示。
       const transferGroupId = randomUUID();
       await prisma.$transaction(async (tx) => {
@@ -874,28 +879,33 @@ export async function createTransaction(formData: FormData) {
             },
           });
           createdIds.push(created.id);
+          createdOutflowById.set(created.id, { id: fromAcc.id, name: fromAcc.name });
           await attachEntryTags({ tx, entryId: created.id, householdId, tagIds });
         }
 
-        // 券包作为红包收入记到被还款账户（与转账 / 代付同口径）：资金账户只付还款金额减券包，
-        // 被还款账户仍按还款金额（含券包）减债。有重复腿被跳过时不补这条，避免单边入账。
+        // 券包收入记到资金流出账户（第一笔出资账户，与 voucherSourceEntryId 指回的主腿一致）：
+        // 资金账户只付还款金额减券包，被还款账户仍按还款金额（含券包）减债。
+        // 有重复腿被跳过时不补这条，避免单边入账。
         if (voucherAmount > 0 && createdIds.length === repayRows.length) {
+          const voucherOutflow = createdOutflowById.get(createdIds[0]);
           await tx.txRecord.update({
             where: { id: createdIds[0] },
             data: { voucherAmount: round2(voucherAmount) },
           });
-          await createVoucherIncomeEntry(tx, {
-            householdId,
-            sourceEntryId: createdIds[0],
-            receivingAccountId: target.id,
-            receivingAccountName: target.name,
-            voucherAmount,
-            date,
-            postedAt,
-            currency: voucherCurrency,
-            statementMonth: voucherStatementMonth,
-            note: "券包抵扣",
-          });
+          if (voucherOutflow) {
+            await createVoucherIncomeEntry(tx, {
+              householdId,
+              sourceEntryId: createdIds[0],
+              accountId: voucherOutflow.id,
+              accountName: voucherOutflow.name,
+              voucherAmount,
+              date,
+              postedAt,
+              currency: voucherCurrency,
+              statementMonth: voucherStatementMonth,
+              note: "券包抵扣",
+            });
+          }
         }
       });
 
@@ -953,7 +963,8 @@ export async function createTransaction(formData: FormData) {
         // 券包作用于普通转账，以及用户付款方向的往来（借出/还款/提前还款）；
         // 借入/收回应收款是资金流回现金账户，用户没付款，不拆实付。
         const appliedVoucher = !liabilityMode || voucherAppliesToLiabilityMode(liabilityMode) ? voucherAmount : 0;
-        // 金额格是实付：转出账户扣实付，收款账户由券包收入腿补到「实付 + 券包」。
+        // 金额格是实付：转出账户扣实付，收款账户按主交易 voucherAmount 显示「实付 + 券包」；
+        // 券包收入腿归属转出账户。
         const signedTransferAmount = liabilityMode === "collect_in" ? amountAbs : -amountAbs;
         const transferSource = liabilityMode ? liabilitySourceForMode(liabilityMode) : ORDINARY_TRANSFER_SOURCE;
 
@@ -998,7 +1009,7 @@ export async function createTransaction(formData: FormData) {
             currency: transferCurrency,
             statementMonth: transferStatementMonth,
             source: transferSource,
-            // 债务减少 = 实付 + 券包（券包收入腿补进来的那部分也算本金）。
+            // 债务减少 = 实付 + 券包（券包部分记在流出账户的红包收入腿）。
             principalAmount: liabilityMode ? round2(amountAbs + appliedVoucher) : null,
             interestAmount: liabilityMode ? 0 : null,
             feeAmount: liabilityMode ? 0 : null,
@@ -1012,8 +1023,8 @@ export async function createTransaction(formData: FormData) {
           await createVoucherIncomeEntry(tx, {
             householdId,
             sourceEntryId: created.id,
-            receivingAccountId: toAcc.id,
-            receivingAccountName: toAcc.name,
+            accountId: fromAcc.id,
+            accountName: fromAcc.name,
             voucherAmount: appliedVoucher,
             date,
             postedAt,
@@ -1046,10 +1057,8 @@ export async function createTransaction(formData: FormData) {
         if (!acc) throw new Error(t("sidebar.action.accountNotFound"));
         // 存款账户参与收支（2026-09-18）：分类在白名单内即放行（收入=存款利息，
         // 支出=存款手续费/利息支出），其余分类仍拒。
-        if (!isIncomeExpensePostingAccount(acc)) {
-          if (!isDepositAccount(acc) || !isDepositPostingCategoryAllowed(cat?.name ?? null, "expense")) {
-            throw new Error(t("sidebar.action.investmentNoIncomeExpense"));
-          }
+        if (!isIncomeExpensePostingAllowed(acc, cat?.name ?? null, "expense")) {
+          throw new Error(t("sidebar.action.investmentNoIncomeExpense"));
         }
         // 消费分期同样按实付分期（2026-11-24 用户口径）：券包抵扣后卡上欠的钱就是实付
         // （paidAmountAbs），按总额分期会把券包金额变成一笔不存在的欠款。本金上限 = 实付。
@@ -1137,7 +1146,7 @@ export async function createTransaction(formData: FormData) {
             account: { id: acc.id, name: acc.name },
             sourceType: CreditCardInstallmentSourceType.transaction,
             sourceEntryId: created.id,
-            // 原金额 = 实际支付（总额 − 券包），与主交易落库金额一致。
+            // 原金额 = 实付（合并还款已扣券包），与主交易落库金额一致。
             originalAmount: paidAmountAbs,
             principalOverrides,
             principal: installmentAmount,
@@ -1182,7 +1191,8 @@ export async function createTransaction(formData: FormData) {
         });
         const advanceAccount = resolvedAdvance.account;
         if (advanceAccount.id === acc.id) throw new Error(t("sidebar.action.cashAccountSameAsSettlement"));
-        // 金额格是实付：主交易记实付，券包由收入腿补到代付账户（合计 = 实付 + 券包）。
+        // 金额格是实付：主交易记实付，收款侧按 voucherAmount 显示合计（实付 + 券包）；
+        // 券包收入腿记到付款账户。
         const paidAmountRaw = amountRaw < 0 ? -paidAmountAbs : paidAmountAbs;
         const transfer = resolveAdvanceTransfer({ amount: paidAmountRaw, cashAccount: acc, advanceAccount });
         const statementMonth = statementMonthForTransfer(date, transfer.fromAccount, transfer.toAccount);
@@ -1210,19 +1220,19 @@ export async function createTransaction(formData: FormData) {
         });
         createdEntryId = created.id;
         await attachEntryTags({ tx, entryId: created.id, householdId, tagIds });
-        // 代付：券包作为收入进被转账的账户（advance 账户）。
+        // 代付：券包收入记到资金流出账户（付款账户）。
         if (voucherAmount > 0) {
           await createVoucherIncomeEntry(tx, {
             householdId,
             sourceEntryId: created.id,
-            receivingAccountId: transfer.toAccount.id,
-            receivingAccountName: transfer.toAccount.name,
-            voucherAmount,
-            date,
-            postedAt: null,
-            currency: normalizeCurrency(acc.currency),
-            statementMonth,
-            note: note ? `券包抵扣：${note}` : "券包抵扣",
+            accountId: transfer.fromAccount.id,
+            accountName: transfer.fromAccount.name,
+              voucherAmount,
+              date,
+              postedAt,
+              currency: normalizeCurrency(acc.currency),
+              statementMonth,
+              note: note ? `券包抵扣：${note}` : "券包抵扣",
           });
         }
       });
@@ -1259,11 +1269,8 @@ export async function createTransaction(formData: FormData) {
           acc && (acc.kind === AccountKind.bank_credit || acc.kind === AccountKind.loan) && acc.billingDay
             ? toStatementMonth(creditBillEffectiveDate({ type, date, postedAt }) ?? date, acc.billingDay, acc.billingDayTxPeriod)
             : null;
-        if (acc && !isIncomeExpensePostingAccount(acc)) {
-          // 存款账户参与收支（2026-09-18）：分类白名单内放行（收入=存款利息）。
-          if (!isDepositAccount(acc) || !isDepositPostingCategoryAllowed(cat?.name ?? null, "income")) {
-            throw new Error(t("sidebar.action.investmentNoIncomeExpense"));
-          }
+        if (acc && !isIncomeExpensePostingAllowed(acc, cat?.name ?? null, "income")) {
+          throw new Error(t("sidebar.action.investmentNoIncomeExpense"));
         }
         if (acc && isDepositAccount(acc) && !depositLotId) {
           throw new Error("DEPOSIT_LOT_REQUIRED");
@@ -1355,8 +1362,8 @@ export async function createTransaction(formData: FormData) {
       const depositInterestCalcBasisRaw = String(formData.get("depositInterestCalcBasis") ?? "").trim();
       const depositInterestCalcBasis = depositInterestCalcBasisRaw === "monthly" ? "monthly" : depositInterestCalcBasisRaw === "daily" ? "daily" : null;
       const cashAccountIdInput = String(formData.get("cashAccountId") ?? "").trim() || null;
-      const fundConfirmDate = fundConfirmDateStr ? new Date(fundConfirmDateStr) : null;
-      const fundArrivalDate = fundArrivalDateStr ? new Date(fundArrivalDateStr) : null;
+      const fundConfirmDate = fundConfirmDateStr ? parseDateTimeInputToUtc(fundConfirmDateStr) : null;
+      const fundArrivalDate = fundArrivalDateStr ? parseDateTimeInputToUtc(fundArrivalDateStr) : null;
       const fundArrivalAmount = Number.isFinite(fundArrivalAmountRaw) && fundArrivalAmountRaw > 0 ? fundArrivalAmountRaw : null;
       const refundAmount = Number.isFinite(refundAmountRaw) && refundAmountRaw > 0 ? Math.abs(refundAmountRaw) : null;
       const refundDate = refundDateStr ? new Date(`${refundDateStr.slice(0, 10)}T00:00:00.000Z`) : null;
@@ -1919,7 +1926,7 @@ async function editSplitWealthTransaction(
   const businessTransactionId = String(formData.get("businessTransactionId") ?? "").trim();
   const dateStr = String(formData.get("date") ?? "").trim();
   if (!dateStr) throw new Error(t("sidebar.action.applyDateRequired"));
-  const date = new Date(dateStr);
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
   const subtypeInput = String(formData.get("subtype") ?? "buy").trim();
   const validSubtypes = Object.values(FundSubtype);
   const subtype: FundSubtype = validSubtypes.includes(subtypeInput as FundSubtype) ? (subtypeInput as FundSubtype) : FundSubtype.buy;
@@ -2300,13 +2307,13 @@ export async function editInvestment(formData: FormData) {
   const metalUnitPrice: number | null = Number.isFinite(metalUnitPriceRaw) && metalUnitPriceRaw > 0 ? metalUnitPriceRaw : fundNav ?? null;
   const metalFee: number | null = Number.isFinite(metalFeeRaw) && metalFeeRaw > 0 ? metalFeeRaw : fundFee ?? null;
   const fundConfirmDate = hasFundConfirmDate
-    ? (fundConfirmDateStr ? new Date(fundConfirmDateStr) : null)
+    ? (fundConfirmDateStr ? parseDateTimeInputToUtc(fundConfirmDateStr) : null)
     : undefined;
   const cashAccountId = hasCashAccountId
     ? (cashAccountIdStr || null)
     : undefined;
   const fundArrivalDate = hasFundArrivalDate
-    ? (fundArrivalDateStr ? new Date(fundArrivalDateStr) : null)
+    ? (fundArrivalDateStr ? parseDateTimeInputToUtc(fundArrivalDateStr) : null)
     : undefined;
   const fundArrivalAmount: number | null | undefined = hasFundArrivalAmount
     ? (Number.isFinite(fundArrivalAmountRaw) && fundArrivalAmountRaw > 0 ? fundArrivalAmountRaw : null)
@@ -2335,7 +2342,7 @@ export async function editInvestment(formData: FormData) {
   if (!entryId) return { ok: false as const, error: t("sidebar.action.missingParams") };
   const amountAbs = Number.isFinite(amountRaw) ? Math.abs(amountRaw) : 0;
   if (!dateStr) return { ok: false as const, error: t("sidebar.action.applyDateRequired") };
-  const date = new Date(dateStr);
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
   const redeemLike = subtype === "redeem" || subtype === "switch_out";
   const validSubtypes = Object.values(FundSubtype);
   const fundSubtypeValue: FundSubtype = validSubtypes.includes(subtype as FundSubtype) ? (subtype as FundSubtype) : FundSubtype.buy;
@@ -3693,8 +3700,8 @@ export async function updateTransactionFromDialog(formData: FormData) {
   // 每期本金拆分；不提交 = 等额分摊。
   const editInstallmentPrincipalsRaw = formData.get("installmentPrincipals");
 
-  const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
-  const postedAt = type === "expense" || type === "income" || type === "transfer" || type === "combined_repay" ? (postedAtInput ?? date) : null;
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
+  const postedAt = postedAtInput ?? date;
   const earlyEditFundSubtype =
     String(formData.get("fundSubtype") ?? formData.get("subtype") ?? "").trim() ||
     String(formData.get("subtype") ?? "").trim();
@@ -3845,7 +3852,7 @@ export async function updateTransactionFromDialog(formData: FormData) {
         }
         // 券包作用于普通转账及用户付款方向的往来（借出/还款/提前还款）；
         // 借入/收回应收款不拆实付。金额格是实付：转出账户扣实付，
-        // 另一边由 source=voucher 的 income 分录补到「实付 + 券包」。
+        // 另一边按主交易 voucherAmount 体现「实付 + 券包」；source=voucher 收入腿归属流出账户。
         const editAppliedVoucher = !liabilityMode || voucherAppliesToLiabilityMode(liabilityMode) ? voucherAmount : 0;
         const signedTransferAmount = liabilityMode === "collect_in"
           ? amountAbs
@@ -3897,16 +3904,16 @@ export async function updateTransactionFromDialog(formData: FormData) {
               : null,
           },
         });
-        // 券包收入腿跟随主交易更新：有券包则更新/重建到收款账户，清掉则软删。
+        // 券包收入腿跟随主交易更新：有券包则更新/重建到资金流出账户，清掉则软删。
         await reconcileVoucherIncomeEntry(tx, {
           householdId: ctx.householdId,
           sourceEntryId: entryId,
-          receivingAccountId: toAcc.id,
-          receivingAccountName: toAcc.name,
+          accountId: fromAcc.id,
+          accountName: fromAcc.name,
           voucherAmount: editAppliedVoucher,
           date,
           postedAt,
-          currency: transferCurrency ?? normalizeCurrency(toAcc.currency),
+          currency: transferCurrency ?? normalizeCurrency(fromAcc.currency),
           statementMonth: transferStatementMonth,
           note: note ? `券包抵扣：${note}` : "券包抵扣",
         });
@@ -4147,7 +4154,8 @@ export async function updateTransactionFromDialog(formData: FormData) {
           liabilityObjectId,
           preferredAccountId: preferredAdvanceAccountId,
         });
-        // 金额格是实付：主交易记实付，券包由收入腿补到代付账户（合计 = 实付 + 券包）。
+        // 金额格是实付：主交易记实付，收款侧按 voucherAmount 显示合计（实付 + 券包）；
+        // 券包收入腿记到付款账户。
         const paidAmountRaw = amountRaw < 0 ? -amountAbs : amountAbs;
         const transfer = resolveAdvanceTransfer({ amount: paidAmountRaw, cashAccount: acc, advanceAccount: resolvedAdvance.account });
         const statementMonth = statementMonthForTransfer(date, transfer.fromAccount, transfer.toAccount);
@@ -4168,7 +4176,7 @@ export async function updateTransactionFromDialog(formData: FormData) {
             counterpartyInstitutionName: resolvedAdvance.objectName,
             statementMonth,
             date,
-            postedAt: null,
+            postedAt,
             type: TransactionType.transfer,
             source: "advance",
             note: note || transfer.defaultNote,
@@ -4181,11 +4189,11 @@ export async function updateTransactionFromDialog(formData: FormData) {
         await reconcileVoucherIncomeEntry(tx, {
           householdId: ctx.householdId,
           sourceEntryId: entryId,
-          receivingAccountId: transfer.toAccount.id,
-          receivingAccountName: transfer.toAccount.name,
+          accountId: transfer.fromAccount.id,
+          accountName: transfer.fromAccount.name,
           voucherAmount,
           date,
-          postedAt: null,
+          postedAt,
           currency: normalizeCurrency(acc.currency),
           statementMonth,
           note: note ? `券包抵扣：${note}` : "券包抵扣",
@@ -4227,8 +4235,8 @@ export async function updateTransactionFromDialog(formData: FormData) {
       }
       // 账户没变时放行：系统生成的存款利息收入等历史记录本来就落在定期存款账户上，
       // 用户编辑它们只是为了改金额/备注/分类/日期，不应该因为「原账户不是普通记账账户」而被拦住。
-      // 一旦把账户改到别的账户，仍然按普通规则硬校验（不能主动把收支改挂到存款/投资账户）。
-      if (!isIncomeExpensePostingAccount(acc) && acc.id !== entry.accountId) {
+      // 账户改了才按创建/批量共用的 isIncomeExpensePostingAllowed 校验（存款白名单同样放行）。
+      if (acc.id !== entry.accountId && !isIncomeExpensePostingAllowed(acc, cat?.name ?? null, type === "income" ? "income" : "expense")) {
         throw new Error(t("sidebar.action.investmentNoIncomeExpense"));
       }
 
@@ -4370,7 +4378,7 @@ export async function updateTransactionFromDialog(formData: FormData) {
           account: { id: acc.id, name: acc.name },
           sourceType: CreditCardInstallmentSourceType.transaction,
           sourceEntryId: entryId,
-          // 原金额 = 实际支付（总额 − 券包），与主交易落库金额一致。
+          // 原金额 = 实付（合并还款已扣券包），与主交易落库金额一致。
           originalAmount: editPaidAbs,
           principalOverrides: editPrincipalOverrides,
           principal: editInstallmentAmount,
@@ -4499,7 +4507,7 @@ async function updateCombinedRepayGroupFromDialog(formData: FormData) {
   const targetAccountId = String(formData.get("toAccountId") ?? "").trim();
   if (!targetAccountId) return { ok: false as const, error: t("sidebar.action.combinedRepayTargetRequired") };
   const dateStr = String(formData.get("date") ?? "").trim();
-  const date = dateStr && !Number.isNaN(new Date(dateStr).getTime()) ? new Date(dateStr) : new Date();
+  const date = parseDateTimeInputToUtc(dateStr) ?? new Date();
   const postedAt = parseOptionalDateTimeInput(formData.get("postedAt")) ?? date;
   const amountAbs = Math.abs(parseMoneyInput(formData.get("amount") ?? null));
   // 还款金额 = 各行实付 + 券包，资金账户只付实付部分（与新建同一口径）。
@@ -4574,6 +4582,7 @@ async function updateCombinedRepayGroupFromDialog(formData: FormData) {
   const changes: EntryBalanceChange[] = [];
   const touchedAccountIds = new Set<string>([targetAccountId]);
   let firstLegId = "";
+  let firstLegOutflow: { id: string; name: string } | null = null;
 
   try {
     await prisma.$transaction(async (tx) => {
@@ -4616,6 +4625,7 @@ async function updateCombinedRepayGroupFromDialog(formData: FormData) {
           throw new Error(t("sidebar.action.combinedRepayTargetNotLiability"));
         }
         touchedAccountIds.add(fromAcc.id);
+        if (rowIndex === 0) firstLegOutflow = { id: fromAcc.id, name: fromAcc.name };
 
         const rowCurrency = resolveSameCurrencyTransfer(fromAcc, target);
         const transferStatementMonth = statementMonthForTransfer(date, fromAcc, target);
@@ -4695,9 +4705,10 @@ async function updateCombinedRepayGroupFromDialog(formData: FormData) {
       const voucherCategory = voucherAmount > 0
         ? await ensureDefaultCategory(tx, ctx.householdId, "income", SYSTEM_VOUCHER_CATEGORY, null, true)
         : null;
+      // 券包收入腿记到第一笔主腿的资金流出账户（与 voucherSourceEntryId 指回的主腿一致）。
       const voucherData = {
-        accountId: target.id,
-        accountName: target.name,
+        accountId: firstLegOutflow?.id ?? target.id,
+        accountName: firstLegOutflow?.name ?? target.name,
         amount: round2(voucherAmount),
         type: TransactionType.income,
         date,

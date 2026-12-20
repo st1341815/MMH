@@ -13,6 +13,8 @@ import { SmartSelect, type SmartSelectOption } from "./SmartSelect";
 import { STOCK_HOLDING_COLLAPSED_GROUPS, buildStockHoldingSelectOptions } from "./stockHoldingSelect";
 import { useAccountSSFilter } from "./accountSSFilter";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
+import { runBackgroundCommit, type BackgroundCommitStep } from "@/lib/client/background-commit";
+import { showToast } from "@/lib/client/confirm-dialog";
 import { isEntryConversionRequest } from "@/lib/client/entry-conversion";
 import { useCloseOnNavigation } from "@/lib/client/useCloseOnNavigation";
 /** 记账弹窗整窗外壳：宽度/标题栏/表单/FT 页签卡片/固定页脚/高度锁定统一由它负责。 */
@@ -28,6 +30,7 @@ import {
 } from "@/lib/client/stock-holdings-cache";
 import { formatAmountDraft, formatMoneyWithCurrencyCode as formatMoney } from "@/lib/format";
 import { stripRepoNotePrefix } from "@/lib/repo";
+import { formatStockQuantity, stockQuantityDecimals } from "@/lib/stock/market";
 import { todayDateLocalYmd as todayDateInputValue } from "@/lib/date-utils";
 import { useI18n } from "@/lib/i18n";
 
@@ -247,11 +250,6 @@ const ADJUST_ACTIONS: Array<{ key: StockAdjustAction; labelKey: string }> = [
 function parseNumber(value: string) {
   const num = Number(String(value).replace(/,/g, "").trim());
   return Number.isFinite(num) && num >= 0 ? num : 0;
-}
-
-function formatStockQuantity(value?: number | null, locale = "zh-CN") {
-  if (value == null || !Number.isFinite(Number(value))) return "";
-  return Number(value).toLocaleString(locale, { maximumFractionDigits: 4 });
 }
 
 function sumFeeValues(values: Array<number | null | undefined>) {
@@ -575,6 +573,8 @@ export function StockTransactionFormModal({
   const [sellHoldings, setSellHoldings] = useState<SellStockHolding[]>([]);
   const [sellHoldingsLoading, setSellHoldingsLoading] = useState(false);
   const [sellHoldingsError, setSellHoldingsError] = useState("");
+  /** 当前 sellHoldings 属于哪个「账户 + 口径 + 交易日」：改日期后要等这一份落地才重新对齐。 */
+  const [sellHoldingsKey, setSellHoldingsKey] = useState("");
   /** 记账成功后自增：让持仓下拉重拉一次（缓存已作废），「保存并再记一笔」不会拿着旧数量。 */
   const [holdingsRefreshTick, setHoldingsRefreshTick] = useState(0);
   const [tradeDate, setTradeDate] = useState(today);
@@ -684,7 +684,8 @@ export function StockTransactionFormModal({
   /**
    * 持仓下拉（卖出 / 分红 / 股本变动 / 股息税共用）：当前持仓一组、已清仓一组。
    * 分组、parentId、默认收起都在 buildStockHoldingSelectOptions 里统一处理，
-   * 各页签只是数据源不同（股息税按 includeZero=1 拉全量，其余按交易日回放）。
+   * 各页签只是数据源不同：股息税 includeZero=1 拉全量；分红按交易日回放但带 includeZero
+   * （登记日后清仓的仍在分红名单）；卖出/股本变动按交易日回放、只认正持仓。
    */
   const holdingSelectOptions = useMemo<SmartSelectOption[]>(() => {
     // 编辑历史行时那只股票可能已经不在持仓表里（换过账户、或资料被清理），补进列表避免下拉显示空白。
@@ -700,17 +701,19 @@ export function StockTransactionFormModal({
       { active: t("stockTx.holdingGroupActive"), closed: t("stockTx.holdingGroupClosed") },
       (holding, closed) => (closed
         ? `${holding.stockCode} · ${t("stockTx.holdingGroupClosed")}`
-        : `${holding.stockCode} · ${t("stockTx.holdingCurrentQuantitySubLabel", { quantity: formatStockQuantity(holding.quantity, language) })}`),
+        : `${holding.stockCode} · ${t("stockTx.holdingCurrentQuantitySubLabel", { quantity: formatStockQuantity(holding.quantity, holding.market, holding.stockCode, language) })}`),
       extras,
     );
   }, [language, selectedSecurityId, sellHoldings, stockCode, stockName, t]);
   const selectedSellHolding = sellHoldings.find((holding) => holding.securityId === selectedSecurityId) ?? null;
 
   /**
-   * 切页签后要按新页签的口径重新对齐「当前这只股票」：持仓列表可能换了一份
-   * （股息税 includeZero=1，卖出/分红按交易日回放），数量也要跟着重算。
+   * 切页签 / 改交易日后要按新口径重新对齐「当前这只股票」：持仓列表可能换了一份
+   * （股息税 includeZero=1；分红按交易日回放但带 includeZero；卖出/股本变动只含正持仓），
+   * 数量也要跟着重算。记下来源：改日期时如果这一天已经没有这只股票的持仓，要把它清掉；
+   * 切页签则保留代码。分红带 includeZero 后已清仓股票仍在列表里，不会被误清。
    */
-  const pendingHoldingResyncRef = useRef(false);
+  const pendingHoldingResyncRef = useRef<"tab" | "date" | null>(null);
   /** 用户自己填过数量：切页签重算时不要拿持仓量覆盖它（换股票 / 重新打开时复位）。 */
   const quantityEditedRef = useRef(false);
 
@@ -740,7 +743,7 @@ export function StockTransactionFormModal({
       setSelectedSecurityId("");
       return;
     }
-    pendingHoldingResyncRef.current = true;
+    pendingHoldingResyncRef.current = "tab";
   }
 
   function handleTradeDateChange(value: string) {
@@ -748,11 +751,14 @@ export function StockTransactionFormModal({
     // 费率按交易日取规则，手改过的费用与合计一并回到自动。
     setFeeTotalOverride(null);
     setAmountTotalOverride(null);
+    // 卖出/分红/股本变动的可选持仓按交易日回放：这里只把这一笔的数量清掉，
+    // 已选的股票保留，等新日期的持仓列表落地后按同一只重新对齐、数量按当日可卖重算
+    // （2026-12-10：此前整只清空，改个日期就得重新选一遍）。
     if (action === "sell" || action === "dividend" || action === "share_change") {
-      setSelectedSecurityId("");
-      setStockCode("");
-      setStockName("");
+      if (editingId) return;
       setQuantity("");
+      quantityEditedRef.current = false;
+      pendingHoldingResyncRef.current = "date";
     }
   }
 
@@ -763,7 +769,7 @@ export function StockTransactionFormModal({
     setMarket(holding.market);
     setStockCode(holding.stockCode);
     setStockName(holding.stockName?.trim() || holding.stockCode);
-    setQuantity(action === "sell" ? formatStockQuantity(holding.quantity, language) : "");
+    setQuantity(action === "sell" ? formatStockQuantity(holding.quantity, holding.market, holding.stockCode, language) : "");
     // 换了一只股票：数量按新持仓带出，之前手填的合计也不再对应这笔成交。
     quantityEditedRef.current = false;
     setAmountTotalOverride(null);
@@ -790,6 +796,9 @@ export function StockTransactionFormModal({
   // 股息税必须挂在一只有持仓的股票上（清仓后的补扣挂已清仓的那只），所以它和卖出/分红/股本变动
   // 一样走「持仓下拉」，而不是手输代码。
   const needsHoldingPicker = isHoldingSelectionAction || isAdjustAction;
+  // 只有分红（登记日之后清仓仍会分红）与股息税补扣要能选到已清仓的股票；卖出/股本变动
+  // 必须只给当日正持仓，否则「可卖数量」会拿到 0、甚至能卖出已清仓的股票。
+  const includeClosedCandidates = isDividendAction || isAdjustAction;
   const isTaxRefundAction = adjustAction === "tax_refund";
   // 退税是资金回流，字段名要说「退还金额」，不能让用户以为又要扣一笔。
   const adjustAmountLabel = t(isTaxRefundAction ? "stockTx.refundAmount" : "stockTx.adjustAmount");
@@ -800,6 +809,7 @@ export function StockTransactionFormModal({
   const showAmountField = isCashAmountAction;
   const showNetAmount = isDividendCash || isDividendCashShares;
   const quantityFieldLabel = (isDividendShares || isDividendCashShares) ? t("stockTx.dividendShares") : quantityLabelForAction(t, transactionAction);
+  const quantityPrecision = stockQuantityDecimals(market);
   const grossFromQuantity = parseNumber(quantity) * parseNumber(price);
   const effectiveGrossAmount = isBuySell ? grossFromQuantity : parseNumber(grossAmount);
   const previewCashAmount = action === "sell" || action === "dividend"
@@ -1037,6 +1047,7 @@ export function StockTransactionFormModal({
     setSellHoldings([]);
     setSellHoldingsLoading(false);
     setSellHoldingsError("");
+    setSellHoldingsKey("");
     setTradeDate(detail?.defaultDate ?? todayDateInputValue());
     setSettleDate("");
     setQuantity("");
@@ -1091,9 +1102,10 @@ export function StockTransactionFormModal({
     setSellHoldings([]);
     setSellHoldingsLoading(false);
     setSellHoldingsError("");
+    setSellHoldingsKey("");
     setTradeDate(tx.tradeDate || todayDateInputValue());
     setSettleDate(tx.settleDate ?? "");
-    setQuantity(tx.quantity == null ? "" : formatStockQuantity(Number(tx.quantity), language));
+    setQuantity(tx.quantity == null ? "" : formatStockQuantity(Number(tx.quantity), tx.market, tx.stockCode, language));
     quantityEditedRef.current = true;
     setPrice(tx.price == null ? "" : String(Number(tx.price)));
     setGrossAmount(tx.grossAmount == null ? "" : formatAmountDraft(tx.grossAmount));
@@ -1210,6 +1222,11 @@ export function StockTransactionFormModal({
                   maturityDate: string | null;
                   clearedDate: string | null;
                   fee: number | null;
+                  /** 借出时的本金（不含手续费）。 */
+                  lentPrincipal?: number | null;
+                  principal?: number | null;
+                  /** 借出腿的用户备注（已去掉系统前缀）。 */
+                  note?: string | null;
                 }>;
               };
             }
@@ -1226,8 +1243,11 @@ export function StockTransactionFormModal({
                 tradeDate: lot.startDate ?? prev.tradeDate,
                 maturityDate: lot.maturityDate ?? prev.maturityDate,
                 fee: lot.fee,
+                // 借出金额按存单上的本金回填：明细行金额是「本金 + 手续费」，
+                // 拿它当本金保存会把手续费再加一次，每改一次条款本金就涨一点。
+                principal: Math.abs(Number(lot.lentPrincipal ?? lot.principal ?? 0)) || prev.principal,
                 settled: Boolean(lot.clearedDate) || prev.settled,
-                note: stripRepoNotePrefix(detail.note ?? "", lot.name),
+                note: stripRepoNotePrefix(lot.note ?? detail.note ?? "", lot.name),
               }
             : prev,
         );
@@ -1502,18 +1522,24 @@ export function StockTransactionFormModal({
   }, [action, editingId, needsHoldingPicker, open, stockAccountId, tradeDate]);
 
   useEffect(() => {
-    // 股息税不看交易日：清仓后的补扣必须能选到那只已清仓的股票，所以取全量持仓（includeZero=1）；
-    // 卖出/分红/股本变动仍按交易日回放，只认当日还在手上的持仓。
+    // 股息税不看交易日：清仓后的补扣要能选到那只已清仓的股票，取全量持仓（includeZero=1）；
+    // 分红仍按交易日回放（避免选到那天之后才买入的股票），但登记日后清仓的也还在分红名单里，
+    // 所以额外带 includeZero=1；卖出/股本变动只认当日正持仓，不能放开。
     if (!open || !needsHoldingPicker || !stockAccountId || (!isAdjustAction && !tradeDate)) {
       setSellHoldingsLoading(false);
       return;
     }
     const controller = new AbortController();
-    const params = isAdjustAction
-      ? new URLSearchParams({ accountId: stockAccountId, includeZero: "1" })
-      : new URLSearchParams({ accountId: stockAccountId, tradeDate });
+    const params = new URLSearchParams({ accountId: stockAccountId });
+    if (isAdjustAction) {
+      params.set("includeZero", "1");
+    } else {
+      params.set("tradeDate", tradeDate);
+      if (isDividendAction) params.set("includeZero", "1");
+    }
+    // 三种口径各自的缓存：卖出 `date|交易日`、分红 `all|交易日`、股息税 `all|`，互不串味。
     const cacheKey = stockHoldingsCacheKey(stockAccountId, {
-      includeZero: isAdjustAction,
+      includeZero: includeClosedCandidates,
       tradeDate: isAdjustAction ? undefined : tradeDate,
     });
     // 上次同样的账户/口径/交易日拉过就先用它把下拉填上：不转圈、立刻能选。
@@ -1521,6 +1547,7 @@ export function StockTransactionFormModal({
     const cachedRows = readStockHoldingsCache(cacheKey);
     setSellHoldingsError("");
     setSellHoldings(cachedRows ?? []);
+    setSellHoldingsKey(cachedRows ? cacheKey : "");
     setSellHoldingsLoading(!cachedRows);
     fetch(`/api/v1/stocks/holdings?${params.toString()}`, {
       signal: controller.signal,
@@ -1532,18 +1559,22 @@ export function StockTransactionFormModal({
         const rows = Array.isArray(data.data?.holdings) ? data.data.holdings : [];
         writeStockHoldingsCache(cacheKey, rows);
         setSellHoldings(rows);
+        setSellHoldingsKey(cacheKey);
       })
       .catch((error) => {
         if ((error as Error)?.name === "AbortError") return;
         // 有缓存就继续用缓存，别把已经能选的下拉清空。
-        if (!cachedRows) setSellHoldings([]);
+        if (!cachedRows) {
+          setSellHoldings([]);
+          setSellHoldingsKey("");
+        }
         setSellHoldingsError(error instanceof Error ? error.message : t("stockTx.error.holdingsLoadFailed"));
       })
       .finally(() => {
         if (!controller.signal.aborted) setSellHoldingsLoading(false);
       });
     return () => controller.abort();
-  }, [holdingsRefreshTick, isAdjustAction, needsHoldingPicker, open, stockAccountId, tradeDate, t]);
+  }, [holdingsRefreshTick, isAdjustAction, isDividendAction, includeClosedCandidates, needsHoldingPicker, open, stockAccountId, tradeDate, t]);
 
   /**
    * 打开时的默认持仓：
@@ -1570,7 +1601,7 @@ export function StockTransactionFormModal({
         setMarket(picked.market);
         setStockCode(picked.stockCode);
         setStockName(picked.stockName?.trim() || picked.stockCode);
-        if (action === "sell") setQuantity(formatStockQuantity(picked.quantity, language));
+        if (action === "sell") setQuantity(formatStockQuantity(picked.quantity, picked.market, picked.stockCode, language));
         return;
       }
     }
@@ -1584,26 +1615,34 @@ export function StockTransactionFormModal({
   }, [action, editingId, isAdjustAction, language, open, prefillStock, selectedSecurityId, sellHoldings, sellHoldingsLoading]);
 
   /**
-   * 切页签（买入/卖出/分红/股本变动/股息税）时保留当前这只股票：
-   * 等新页签的持仓列表回来后按 securityId（回退代码）重新对齐，
+   * 切页签（买入/卖出/分红/股本变动/股息税）或改交易日时保留当前这只股票：
+   * 等新页签/新日期对应的持仓列表回来后按 securityId（回退代码）重新对齐，
    * 卖出还要把数量换成当日可卖数量——换了口径后的持仓可能和上一页签不一样。
    */
   useEffect(() => {
     if (!open || !pendingHoldingResyncRef.current) return;
     if (!needsHoldingPicker) {
-      pendingHoldingResyncRef.current = false;
+      pendingHoldingResyncRef.current = null;
       return;
     }
     if (editingId) {
       // 编辑历史行时数量是用户填的，别拿持仓量覆盖。
-      pendingHoldingResyncRef.current = false;
+      pendingHoldingResyncRef.current = null;
       return;
     }
-    // 新页签的持仓列表还没落地（正在拉 / 还没开始拉）就再等一次：
-    // 切页签那一帧 sellHoldings 仍是旧值或空数组，这里提前收工会把选中值丢掉。
-    if (sellHoldingsLoading || sellHoldings.length === 0) return;
-    pendingHoldingResyncRef.current = false;
-    // 打开时带进来的那只股票到这里就交出去了，别留着让「改交易日清空重选」又被它选回来。
+    // 新页签/新日期的持仓列表还没落地就再等一次：
+    // 切页签那一帧 sellHoldings 仍是旧值，这里提前收工会把选中值丢掉。
+    if (sellHoldingsLoading) return;
+    const expectedKey = stockHoldingsCacheKey(stockAccountId, {
+      includeZero: includeClosedCandidates,
+      tradeDate: isAdjustAction ? undefined : tradeDate,
+    });
+    // 列表可能还是上一个交易日的（改日期后请求还没回来），按缓存键认人，别拿旧日期算数量。
+    if (sellHoldingsKey !== expectedKey) return;
+    if (sellHoldings.length === 0 && sellHoldingsError) return;
+    const resyncReason = pendingHoldingResyncRef.current;
+    pendingHoldingResyncRef.current = null;
+    // 打开时带进来的那只股票到这里就交出去了，别留着让「改交易日」又被它选回来。
     setPrefillStock(null);
     const code = normalizeStockCode(stockCode);
     const holding = (selectedSecurityId
@@ -1618,13 +1657,19 @@ export function StockTransactionFormModal({
       setMarket(holding.market);
       setStockCode(holding.stockCode);
       setStockName(holding.stockName?.trim() || holding.stockCode);
+    } else if (resyncReason === "date") {
+      // 改到的这一天确实没有这只股票的持仓（例如在买入之前/已清仓）：清掉选择，
+      // 避免拿别的日期的可卖数量提交卖出。切页签时保留代码，买回卖出仍能沿用。
+      setSelectedSecurityId("");
+      setStockCode("");
+      setStockName("");
     }
-    // 用户自己填过数量就留着；没填过才按新页签口径带出（卖出 = 当日可卖数量）。
+    // 用户自己填过数量就留着；没填过才按新页签/新日期口径带出（卖出 = 当日可卖数量）。
     if (!quantityEditedRef.current) {
-      setQuantity(action === "sell" && holding ? formatStockQuantity(holding.quantity, language) : "");
+      setQuantity(action === "sell" && holding ? formatStockQuantity(holding.quantity, holding.market, holding.stockCode, language) : "");
     }
     setAmountTotalOverride(null);
-  }, [action, editingId, language, needsHoldingPicker, open, selectedSecurityId, sellHoldings, sellHoldingsLoading, stockCode]);
+  }, [action, editingId, isAdjustAction, includeClosedCandidates, language, needsHoldingPicker, open, selectedSecurityId, sellHoldings, sellHoldingsError, sellHoldingsKey, sellHoldingsLoading, stockAccountId, stockCode, tradeDate]);
 
   const loadFeeEstimate = useCallback(async (refresh = false) => {
     const normalizedCode = normalizeStockCode(stockCode);
@@ -1756,7 +1801,12 @@ export function StockTransactionFormModal({
       return;
     }
     if (action === "sell" && selectedSellHolding && parseNumber(quantity) > selectedSellHolding.quantity + 0.000001) {
-      window.alert(t("stockTx.alert.sellQuantityExceeds", { quantity: formatStockQuantity(selectedSellHolding.quantity, language) }));
+      window.alert(t("stockTx.alert.sellQuantityExceeds", { quantity: formatStockQuantity(selectedSellHolding.quantity, selectedSellHolding.market, selectedSellHolding.stockCode, language) }));
+      return;
+    }
+    // A 股按整股成交：只拦小数，不强制 100 股整手（零股卖出、ETF 都合法）。
+    if (showQuantityField && stockQuantityDecimals(market) === 0 && quantity.trim() && !Number.isInteger(parseNumber(quantity))) {
+      window.alert(t("stockTx.alert.quantityIntegerOnly"));
       return;
     }
     if ((isDividendShares || isDividendCashShares) && !parseNumber(quantity)) {
@@ -1818,77 +1868,123 @@ export function StockTransactionFormModal({
         }
         return data;
       };
+      // 「保存并再记一笔」要留着窗口填下一笔；其余先在本地校验通过后关窗，
+      // 两段请求（现金分红 + 送转股）与附件都放后台，失败再原样重开。
+      const keepOpen = submitModeRef.current === "repeat" && !editingId;
       let lastData: Awaited<ReturnType<typeof postTransaction>> | null = null;
-      if (isDividendCashShares && !editingId) {
-        // Split one "cash dividend + bonus/transferred shares" entry into two independent business records:
-        // 1) dividend: cash dividend (dividend amount + net arrival -> securities cash account)
-        lastData = await postTransaction({
-          ...commonPayload,
-          action: "dividend",
-          grossAmount: effectiveGrossAmount || undefined,
-          netAmount: netAmount || undefined,
-        });
-        // 2) bonus_share: bonus/transferred shares (only adds holding quantity, no cash flow)
-        await postTransaction({
-          ...commonPayload,
-          action: "bonus_share",
-          quantity: quantity || undefined,
-          grossAmount: 0,
-        });
-      } else {
-        lastData = await postTransaction({
-          ...commonPayload,
-          action: transactionAction,
-          ...feeOverrides,
-          quantity: showQuantityField ? quantity || undefined : undefined,
-          price: showPriceField ? price || undefined : undefined,
-          grossAmount: showAmountField ? effectiveGrossAmount || undefined : undefined,
-          // 「金额合计」手改过就是这笔的实际收付金额（后端 netAmount 优先于 成交额±费用）。
-          netAmount: showNetAmount ? netAmount || undefined : amountTotalOverride != null ? amountTotalValue : undefined,
-        });
-      }
-      if (requestId) {
-        window.dispatchEvent(new CustomEvent(editingId ? "mmh:stock:edit:success" : "mmh:stock:create:success", { detail: { requestId } }));
-      }
-      // 持仓已经变了：缓存作废并让持仓下拉重拉，「保存并再记一笔」时数量才是新的。
-      invalidateStockHoldingsCache(stockAccountId);
-      setHoldingsRefreshTick((prev) => prev + 1);
-      requestAnimationFrame(() => {
-        const accountIds = Array.from(new Set([stockAccountId, selectedCashAccount?.id].filter((id): id is string => Boolean(id))));
-        recordRecentAccounts(accountIds);
-        dispatchFinanceDataChanged({
-          reason: editingId ? "stock-transaction-update" : "stock-transaction-save",
-          accountIds,
-          entryIds: [lastData?.data?.transaction?.cashEntryId ?? "", lastData?.data?.transaction?.id ?? ""].filter(Boolean),
-        });
-      });
-      const nextAttachmentEntryId = lastData?.data?.transaction?.cashEntryId ?? attachmentEntryId ?? null;
-      if (nextAttachmentEntryId && pendingAttachmentFiles.length > 0) {
-        try {
-          await uploadEntryAttachmentFiles(nextAttachmentEntryId, pendingAttachmentFiles);
-          setPendingAttachmentFiles([]);
-        } catch (attachmentError) {
-          window.alert(t("attachments.saveAfterCreateFailed", {
-            reason: attachmentError instanceof Error ? attachmentError.message : t("attachments.uploadFailed"),
-          }));
-        }
-      }
-      if (submitModeRef.current === "repeat" && !editingId) {
-        repeatDraft();
-      } else {
+      if (!keepOpen) {
         setOpen(false);
-        if (editingId) {
-          setEditingId(null);
-          resetDraft();
-        } else {
-          resetDraft();
-        }
+        setSubmitting(false);
+        submitModeRef.current = "close";
       }
+      const steps: BackgroundCommitStep[] = [
+        {
+          label: t("liabilityShell.saving"),
+          run: async () => {
+            try {
+              if (isDividendCashShares && !editingId) {
+                // Split one "cash dividend + bonus/transferred shares" entry into two independent business records:
+                // 1) dividend: cash dividend (dividend amount + net arrival -> securities cash account)
+                lastData = await postTransaction({
+                  ...commonPayload,
+                  action: "dividend",
+                  grossAmount: effectiveGrossAmount || undefined,
+                  netAmount: netAmount || undefined,
+                });
+                // 2) bonus_share: bonus/transferred shares (only adds holding quantity, no cash flow)
+                await postTransaction({
+                  ...commonPayload,
+                  action: "bonus_share",
+                  quantity: quantity || undefined,
+                  grossAmount: 0,
+                });
+              } else {
+                lastData = await postTransaction({
+                  ...commonPayload,
+                  action: transactionAction,
+                  ...feeOverrides,
+                  quantity: showQuantityField ? quantity || undefined : undefined,
+                  price: showPriceField ? price || undefined : undefined,
+                  grossAmount: showAmountField ? effectiveGrossAmount || undefined : undefined,
+                  // 「金额合计」手改过就是这笔的实际收付金额（后端 netAmount 优先于 成交额±费用）。
+                  netAmount: showNetAmount ? netAmount || undefined : amountTotalOverride != null ? amountTotalValue : undefined,
+                });
+              }
+              return { ok: true };
+            } catch (error) {
+              return { ok: false, error: error instanceof Error ? error.message : t("stockTx.error.saveFailed") };
+            }
+          },
+        },
+      ];
+      const attachmentFiles = pendingAttachmentFiles;
+      if (attachmentFiles.length > 0) {
+        steps.push({
+          label: t("attachments.uploading"),
+          run: async () => {
+            const targetId = lastData?.data?.transaction?.cashEntryId ?? attachmentEntryId ?? null;
+            if (!targetId) return { ok: true };
+            try {
+              await uploadEntryAttachmentFiles(targetId, attachmentFiles);
+              setPendingAttachmentFiles([]);
+            } catch (attachmentError) {
+              showToast({
+                message: t("attachments.saveAfterCreateFailed", {
+                  reason: attachmentError instanceof Error ? attachmentError.message : t("attachments.uploadFailed"),
+                }),
+                tone: "error",
+                duration: 9000,
+              });
+            }
+            return { ok: true };
+          },
+        });
+      }
+      runBackgroundCommit({
+        id: `stock-save:${editingId ?? "new"}`,
+        title: t("stockTx.title"),
+        steps,
+        successLabel: t("backgroundTask.done"),
+        onSuccess: () => {
+          setSubmitting(false);
+          submitModeRef.current = "close";
+          if (requestId) {
+            window.dispatchEvent(new CustomEvent(editingId ? "mmh:stock:edit:success" : "mmh:stock:create:success", { detail: { requestId } }));
+          }
+          // 持仓已经变了：缓存作废并让持仓下拉重拉，「保存并再记一笔」时数量才是新的。
+          invalidateStockHoldingsCache(stockAccountId);
+          setHoldingsRefreshTick((prev) => prev + 1);
+          requestAnimationFrame(() => {
+            const accountIds = Array.from(new Set([stockAccountId, selectedCashAccount?.id].filter((id): id is string => Boolean(id))));
+            recordRecentAccounts(accountIds);
+            dispatchFinanceDataChanged({
+              reason: editingId ? "stock-transaction-update" : "stock-transaction-save",
+              accountIds,
+              entryIds: [lastData?.data?.transaction?.cashEntryId ?? "", lastData?.data?.transaction?.id ?? ""].filter(Boolean),
+            });
+          });
+          if (keepOpen) {
+            repeatDraft();
+            return;
+          }
+          if (editingId) setEditingId(null);
+          resetDraft();
+        },
+        onFailure: (errorCode) => {
+          setSubmitting(false);
+          submitModeRef.current = "close";
+          if (!keepOpen) setOpen(true);
+          showToast({
+            message: `${t("stockTx.error.saveFailed")}：${errorCode || t("stockTx.error.saveFailed")}`,
+            tone: "error",
+            duration: 9000,
+          });
+        },
+      });
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : t("stockTx.error.saveFailed"));
-    } finally {
       submitModeRef.current = "close";
       setSubmitting(false);
+      window.alert(error instanceof Error ? error.message : t("stockTx.error.saveFailed"));
     }
   }
 
@@ -2009,18 +2105,10 @@ export function StockTransactionFormModal({
             <RepoEntryFields
               ref={repoFieldsRef}
               accountId={stockAccountId}
-              accountLabel={selectedAccount?.label ?? ""}
-              accountOptions={sortByAccountUsage(filteredOptions ?? stockAccountOptions, accountUsage)}
-              onAccountChange={(id) => {
-                cashAccountTouchedRef.current = false;
-                setStockAccountId(id);
-              }}
               institutionId={selectedAccount?.institutionId ?? null}
               cashAccounts={repoCashAccounts}
               defaultCashAccountId={cashAccountId || defaultCashAccountId || null}
               resetKey={repoResetKey}
-              onCreateAccount={() => setNestedAccountOpen(true)}
-              createAccountLabel={t("stockTx.addStockAccount")}
               onCreateCashAccount={openNestedCashAccountCreate}
               createCashAccountLabel={t("stockTx.addCashAccount")}
               onSubmittingChange={setRepoSubmitting}
@@ -2032,6 +2120,38 @@ export function StockTransactionFormModal({
         ) : (
           <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <div className="form-label">{t("stockTx.tradeDateLabel")}</div>
+                  <DateStepper value={tradeDate} onChange={handleTradeDateChange} />
+                </div>
+                <div className="space-y-1">
+                  <div className="form-label">{t("txForm.cashAccount")}</div>
+                  <SmartSelect
+                    mode="single"
+                    value={selectedCashAccount?.id ?? cashAccountId}
+                    onChange={(value) => {
+                      cashAccountTouchedRef.current = true;
+                      setCashAccountId(value);
+                    }}
+                    options={sortByAccountUsage(eligibleCashAccountOptions, accountUsage)}
+                    placeholder={eligibleCashAccountOptions.length > 0 ? t("stockTx.selectCashAccount") : t("stockTx.addCashAccount")}
+                    onCreateClick={openNestedCashAccountCreate}
+                    createLabel={t("stockTx.addCashAccount")}
+                    behavior={{ search: true, minDropdownWidth: 260 }}
+                  />
+                  {cashAccountCurrencyMismatch ? (
+                    <div className="text-[11px] text-rose-600">
+                      {t("stockTx.marketCurrencyCashMismatch", {
+                        market,
+                        currency: displayCurrency,
+                        actual: selectedCashAccount?.currency ?? "",
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
                 <div className="space-y-1">
                   <div className="form-label">{t("stockPanel.stockAccountTitle")}</div>
                   <SmartSelect
@@ -2062,31 +2182,6 @@ export function StockTransactionFormModal({
                         market,
                         currency: displayCurrency,
                         actual: selectedAccount?.currency ?? "",
-                      })}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="space-y-1">
-                  <div className="form-label">{t("txForm.cashAccount")}</div>
-                  <SmartSelect
-                    mode="single"
-                    value={selectedCashAccount?.id ?? cashAccountId}
-                    onChange={(value) => {
-                      cashAccountTouchedRef.current = true;
-                      setCashAccountId(value);
-                    }}
-                    options={sortByAccountUsage(eligibleCashAccountOptions, accountUsage)}
-                    placeholder={eligibleCashAccountOptions.length > 0 ? t("stockTx.selectCashAccount") : t("stockTx.addCashAccount")}
-                    onCreateClick={openNestedCashAccountCreate}
-                    createLabel={t("stockTx.addCashAccount")}
-                    behavior={{ search: true, minDropdownWidth: 260 }}
-                  />
-                  {cashAccountCurrencyMismatch ? (
-                    <div className="text-[11px] text-rose-600">
-                      {t("stockTx.marketCurrencyCashMismatch", {
-                        market,
-                        currency: displayCurrency,
-                        actual: selectedCashAccount?.currency ?? "",
                       })}
                     </div>
                   ) : null}
@@ -2150,24 +2245,18 @@ export function StockTransactionFormModal({
                 )}
               </div>
 
-              <div className={`grid grid-cols-1 gap-3 ${isBuySell ? "sm:grid-cols-3" : "sm:grid-cols-1"}`}>
-                <div className="space-y-1">
-                  <div className="form-label">{t("stockTx.tradeDateLabel")}</div>
-                  <DateStepper value={tradeDate} onChange={handleTradeDateChange} />
-                </div>
-                {isBuySell ? (
+              {isBuySell ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
                     <div className="form-label">{quantityFieldLabel}</div>
-                    <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.quantityPlaceholder")} label={quantityFieldLabel} precision={4} />
+                    <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.quantityPlaceholder")} label={quantityFieldLabel} precision={quantityPrecision} />
                   </div>
-                ) : null}
-                {isBuySell ? (
                   <div className="space-y-1">
                     <div className="form-label">{t("stockTx.priceLabel")}</div>
                     <CalcInput value={price} onChange={handlePriceInput} placeholder={t("stockTx.pricePlaceholder")} label={t("stockTx.priceLabel")} precision={4} />
                   </div>
-                ) : null}
-              </div>
+                </div>
+              ) : null}
 
               {isBuySell ? (
                 <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
@@ -2203,7 +2292,7 @@ export function StockTransactionFormModal({
                     {dividendMode === "shares" ? (
                       <div className="space-y-1">
                         <div className="form-label">{t("stockTx.dividendShares")}</div>
-                        <CalcInput value={quantity} onChange={setQuantity} placeholder={t("stockTx.dividendShares")} label={t("stockTx.dividendShares")} precision={4} />
+                        <CalcInput value={quantity} onChange={setQuantity} placeholder={t("stockTx.dividendShares")} label={t("stockTx.dividendShares")} precision={quantityPrecision} />
                       </div>
                     ) : (
                       <>
@@ -2218,7 +2307,7 @@ export function StockTransactionFormModal({
                         {dividendMode === "cash_shares" ? (
                           <div className="space-y-1">
                             <div className="form-label">{t("stockTx.dividendShares")}</div>
-                            <CalcInput value={quantity} onChange={setQuantity} placeholder={t("stockTx.dividendShares")} label={t("stockTx.dividendShares")} precision={4} />
+                            <CalcInput value={quantity} onChange={setQuantity} placeholder={t("stockTx.dividendShares")} label={t("stockTx.dividendShares")} precision={quantityPrecision} />
                           </div>
                         ) : null}
                       </>
@@ -2273,7 +2362,7 @@ export function StockTransactionFormModal({
                       </div>
                       <div className="flex-1 space-y-1">
                         <div className="form-label">{quantityFieldLabel}</div>
-                        <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.shareChangeQuantity")} label={quantityFieldLabel} precision={4} />
+                        <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.shareChangeQuantity")} label={quantityFieldLabel} precision={quantityPrecision} />
                       </div>
                     </div>
                     <div className="text-[11px] leading-relaxed text-slate-500">
@@ -2284,7 +2373,7 @@ export function StockTransactionFormModal({
                 {showQuantityField && !isBuySell && !isDividendAction && !isShareAction ? (
                   <div className="space-y-1">
                     <div className="form-label">{quantityFieldLabel}</div>
-                    <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.quantityPlaceholder")} label={quantityFieldLabel} precision={4} />
+                    <CalcInput value={quantity} onChange={handleQuantityInput} placeholder={t("stockTx.quantityPlaceholder")} label={quantityFieldLabel} precision={quantityPrecision} />
                   </div>
                 ) : null}
                 {showAmountField && !isBuySell && !isDividendAction && !isAdjustAction ? (

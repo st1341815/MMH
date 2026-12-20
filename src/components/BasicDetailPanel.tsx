@@ -163,7 +163,7 @@ type BasicDetailPanelProps = {
    */
   initialDateRange?: { from: string; to: string };
   /**
-   * 表头筛选（展示口径）的初值，由 RSC 从 URL 解析后传入。
+   * 表头筛选（展示口径）的初值，由 RSC 从服务端保存的 `DetailFilterState` 读回后传入。
    *
    * 不能只在客户端读 `window.location`：服务端渲染时读不到、首屏没有筛选徽标，客户端
    * 一上来又有，React 会判定 hydration 不一致并重建整棵子树（徽标先闪 `null`、再闪
@@ -439,8 +439,8 @@ function GuideHotspot({
 
 /**
  * 表头列筛选下推服务端时占用的 filter key。
- * 变更时先把这些 key 从 URL 的 `filters` 里清掉再合并新的，避免「取消勾选某列」后
- * 旧条件还留在查询串上继续生效。
+ * 变更时先把这些 key 从上一份服务端条件里清掉再合并新的，避免「取消勾选某列」后
+ * 旧条件还留着继续生效；查找窗 / 收益开关这类非表头条件原样保留。
  */
 const TABLE_FILTER_SERVER_KEYS = [
   "date",
@@ -1213,7 +1213,7 @@ export function BasicDetailPanel({
    * 范围怎么改都在本地裁、翻到第几页都在本地切，一次请求都不发。
    * 只有当窗口内的行还没到齐（刚进页面那一两秒）时才退回按页取一次。
    */
-  const readCachedDetailPage = useCallback((pageNo: number, size: number): DetailPagePayload | null => {
+  const readCachedDetailPage = useCallback((pageNo: number, size: number): (DetailPagePayload & { complete: boolean }) | null => {
     const snapshot = peekDetailAll<DetailEntry>(detailAllKey);
     if (!snapshot || snapshot.entries.length === 0) return null;
     if (!detailCacheCoversWindow(snapshot, detailAllRangeKey)) return null;
@@ -1223,7 +1223,7 @@ export function BasicDetailPanel({
     const start = (pageNo - 1) * size;
     // 页码落在还没拉回来的那一段：交给按页取数兜底，别显示空页。
     if (start >= windowed.length && windowed.length > 0) return null;
-    return { entries: windowed.slice(start, start + size), totalCount: windowed.length };
+    return { entries: windowed.slice(start, start + size), totalCount: windowed.length, complete: snapshot.done };
   }, [detailAllKey, detailAllRangeKey, openingBalancePending, scopeEntriesOf]);
 
   /**
@@ -1321,7 +1321,11 @@ export function BasicDetailPanel({
       }
       locatingDateRef.current = false;
       setIsPageLoading(false);
-      if (!revalidateCached) return;
+      // 整份缓存已经到齐：这一页就是从「本视图的全部行」里切出来的，没有任何东西
+      // 需要向服务端校正。再打一次同一口径的分页查询，等于把刚省下的整表 CTE
+      // 原样补回去（实测切回「全部收支」会连发 3 次），而这正是「复用缓存」要避免的。
+      // 没到齐（只有前几块）时才照旧 revalidate，缺的那段仍由服务端补。
+      if (!revalidateCached || cached.complete) return;
     }
     const params = new URLSearchParams({
       accountId,
@@ -1998,11 +2002,13 @@ export function BasicDetailPanel({
       }
 
       // 保存前已经把可见行与各作用域缓存就地改过。要不要再取数，只看判定表：
-      //   - 行没换位置、没可能进出结果集 → 一行都不用取（改金额 / 改备注 / 改分类…）；
-      //   - 改日期 / 改账户 / 改类型 → 结构档，按影响域作废缓存重取；
+      //   - 行没换位置、没可能进出结果集 → 一行都不用取（改金额 / 改类型 / 改备注 / 改分类…）；
+      //   - 改日期 / 改账户 → 结构档，按影响域作废缓存重取；
       //   - 转账只改对方账户 → 当前视图留补丁，丢掉对方账户那份旧列表。
       // 判定表在 src/lib/entry-edit-refresh.ts，与编辑窗共用同一份口径。
-      const patchedLocally = editPlan !== null && editPlan.refetch === "none";
+      // 只有「本行已就地打过补丁」（单笔编辑的乐观补丁）才配走 patchedLocally 分支；
+      // 批量编辑没有逐行补丁，必须按 text / structure 档继续走取数刷新。
+      const patchedLocally = editPlan !== null && editPlan.refetch === "none" && detail.rowEditPatch != null;
       if (patchedLocally) {
         const rowLeftThisAccount = (detail.balanceAccountIds ?? []).includes(accountId);
         const balanceAccountIds = detail.balanceAccountIds ?? eventAccountIds;
@@ -2189,7 +2195,7 @@ export function BasicDetailPanel({
   }, [accountId, clientPaginationEnabled, detailAll, hasDetailDateRange, initialDateRange, initialEntriesFromClientCache, localEntries, localTotalCount, pageSize, safePage, serverDateRangeKey]);
 
   // 时间轴两端（双滑块的可拖范围）永远取自**全量**数据：不受时间范围本身、也不受
-  // 日期列筛选、URL 筛选影响，否则拖一次区间滑轨就缩到刚选的范围，再也拖不回更早
+  // 日期列筛选、表头筛选影响，否则拖一次区间滑轨就缩到刚选的范围，再也拖不回更早
   // 的日期。分页模式下当前页只有几十行，从 rows 推导出来只有几天，所以任何模式下
   // 都取一次；拿到之前 chip 保持置灰，绝不拿一页的跨度冒充整条时间轴。
   const dateBoundsControllerRef = useRef<AbortController | null>(null);

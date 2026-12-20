@@ -21,10 +21,27 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const http = require("node:http");
+const https = require("node:https");
+const { execFileSync } = require("node:child_process");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DEFAULT_REPO = "frankluise5220/MMH";
+const GITEE_REPO = "frankluise5220/MMH";
 const FNDEPOT_REPO = "frankluise5220/FnDepot";
+
+function giteeToken() {
+  const env = String(process.env.GITEE_TOKEN || process.env.GITEE_ACCESS_TOKEN || "").trim();
+  if (env) return env;
+  try {
+    return execFileSync("ssh", ["fnvps", "cat /etc/mmh-admin/gitee-token"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
 const TIMEOUT_MS = 20000;
 const FN_SOFTSTORE_API = "http://fnapp.floatingice.win/api/apps";
 const FN_SOFTSTORE_NOTICE_API = "http://fnapp.floatingice.win/api/notice";
@@ -75,18 +92,50 @@ function expectedAssetGroups(version) {
   ];
 }
 
-async function request(url, init = {}, attempt = 1) {
-  try {
-    return await fetch(url, {
-      ...init,
-      headers: { "user-agent": "mmh-check-channels", ...(init.headers || {}) },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+function request(url, init = {}, attempt = 1) {
+  // 用 node:https 而非全局 fetch(undici)：Windows 上 undici 对 raw.githubusercontent.com
+  // 的 IPv6 连接会缓存旧副本，FnDepot 同步后巡检仍拿到旧 fnpack.json、误报渠道未同步；
+  // https 模块 + no-cache 稳定回源。返回 fetch 兼容的 Response 形状。
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const headers = {
+      "user-agent": "mmh-check-channels",
+      "cache-control": "no-cache",
+      pragma: "no-cache",
+      ...(init.headers || {}),
+    };
+    const transport = target.protocol === "http:" ? http : https;
+    const req = transport.request(
+      target,
+      { method: (init.method || "GET").toUpperCase(), headers },
+      (res) => {
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
+        res.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            headers: { get: (name) => res.headers[String(name).toLowerCase()] },
+            json: async () => JSON.parse(body),
+            text: async () => body,
+          });
+        });
+      },
+    );
+    req.setTimeout(TIMEOUT_MS, () => req.destroy(new Error("timeout")));
+    req.on("error", async (error) => {
+      if (attempt >= 3) return reject(new Error(`请求失败（${error.message}）`));
+      await new Promise((r) => setTimeout(r, 1500 * attempt));
+      try {
+        resolve(await request(url, init, attempt + 1));
+      } catch (e) {
+        reject(e);
+      }
     });
-  } catch (error) {
-    if (attempt >= 3) throw new Error(`请求失败（${error.message}）`);
-    await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
-    return request(url, init, attempt + 1);
-  }
+    if (init.body) req.write(init.body);
+    req.end();
+  });
 }
 
 async function getJson(url, headers) {
@@ -121,6 +170,36 @@ function createChecks({ version, repo }) {
         return `${groups.length} 个渠道位齐全${
           extras.length ? `（另有：${extras.join("、")}）` : ""
         }`;
+      },
+    },
+    {
+      label: "Gitee Release",
+      async run() {
+        const token = giteeToken();
+        if (!token) throw new Error("缺少 Gitee 令牌（GITEE_TOKEN 或 fnvps:/etc/mmh-admin/gitee-token）");
+        const release = await getJson(
+          `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/tags/v${version}?access_token=${token}`,
+        );
+        if (!release || !release.id) throw new Error("Gitee 上没有该版本的 Release");
+        const attachments = await getJson(
+          `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/${release.id}/attach_files?access_token=${token}&per_page=100`,
+        );
+        const byName = new Map((attachments || []).map((item) => [item.name, item]));
+        const problems = [];
+        for (const group of expectedAssetGroups(version)) {
+          const ghAsset = group.names.map((name) => state.assets.get(name)).find(Boolean);
+          const name = ghAsset ? ghAsset.name : group.names.find((candidate) => byName.has(candidate));
+          const giteeAsset = name ? byName.get(name) : null;
+          if (!giteeAsset) {
+            problems.push(`缺 ${group.label}`);
+            continue;
+          }
+          if (ghAsset && Number(giteeAsset.size) !== Number(ghAsset.size)) {
+            problems.push(`${name} 大小 ${giteeAsset.size} ≠ GitHub ${ghAsset.size}`);
+          }
+        }
+        if (problems.length) throw new Error(problems.join("；"));
+        return `${expectedAssetGroups(version).length} 个渠道资产与 GitHub 逐字节同大小`;
       },
     },
     {
@@ -291,7 +370,7 @@ async function main() {
   const version = String(args.version || pkg.version || "").trim();
   const repo = String(args.repo || DEFAULT_REPO);
   if (!/^\d+\.\d+\.\d+$/.test(version)) {
-    console.error(`用法：node scripts/check-channels.cjs [--version 0.1.x] [--repo owner/repo]`);
+    console.error(`用法：node scripts/check-channels.cjs [--version X.Y.Z] [--repo owner/repo]`);
     console.error(`版本号不合法：${version || "(空)"}`);
     process.exit(2);
   }
@@ -312,11 +391,12 @@ async function main() {
 
   const notes = pkg.mmhReleaseNotesI18n || {};
   const inApp = String(notes["zh-CN"] || "");
-  if (!inApp.includes("功能改进") || !inApp.includes("Bug 修复")) {
-    failures.push({ label: "应用内说明", reason: "package.json mmhReleaseNotesI18n 缺少功能改进/Bug 修复" });
-    console.log(`  [FAIL] ${"应用内说明".padEnd(16, " ")} package.json 的更新说明缺功能改进/Bug 修复`);
+  const inAppGroups = ["功能改进", "Bug 修复"].filter((group) => inApp.includes(group));
+  if (inAppGroups.length === 0) {
+    failures.push({ label: "应用内说明", reason: "package.json mmhReleaseNotesI18n 缺少更新说明分组（功能改进 / Bug 修复）" });
+    console.log(`  [FAIL] ${"应用内说明".padEnd(16, " ")} package.json 的更新说明缺少分组标题（功能改进 / Bug 修复）`);
   } else {
-    console.log(`  [PASS] ${"应用内说明".padEnd(16, " ")} mmhReleaseNotesI18n（zh-CN）已就位`);
+    console.log(`  [PASS] ${"应用内说明".padEnd(16, " ")} mmhReleaseNotesI18n（zh-CN）已就位（${inAppGroups.join(" / ")}）`);
   }
 
   console.log(`  [INFO] ${"fnOS 官方应用中心".padEnd(14, " ")} 上架与新版本说明只能人工在应用中心确认`);

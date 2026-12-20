@@ -3,7 +3,7 @@ import { z } from "zod";
 import { TransactionType, AccountKind } from "@prisma/client";
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/db/prisma";
-import { addDaysUtc, parseFlexibleDateToYmd, toStatementMonth, businessTodayUtcStart } from "@/lib/date-utils";
+import { addDaysUtc, parseDateTimeInputToUtc, parseFlexibleDateToYmd, resolvePostedAtUtc, toStatementMonth, businessTodayUtcStart } from "@/lib/date-utils";
 import { getCurrentUser } from "@/lib/server/auth";
 import { getHouseholdScope } from "@/lib/server/household-scope";
 import { getHouseholdTimeZone } from "@/lib/server/household-preferences";
@@ -38,10 +38,17 @@ import {
 } from "@/lib/credit/billing";
 import {
   ensureInitialCreditCardBillingDayRules,
+  loadCreditCardBillingRuleState,
   normalizeCreditCardBillingDay,
   recordCreditCardBillingDayChange,
+  seedCreditCardRepaymentIntoRules,
   syncCreditCardBillingDaysFromRules,
 } from "@/lib/server/credit-card-billing-day-rules";
+import {
+  ensureInitialCreditCardCreditLimitRule,
+  recordCreditCardCreditLimitChange,
+  syncCreditCardCreditLimitsFromRules,
+} from "@/lib/server/credit-card-credit-limit-rules";
 import { upsertStatementCategoryRuleFromTx } from "@/lib/statement/category-rules";
 import { upsertStatementInstitutionRuleFromUserEdit } from "@/lib/statement/recognition-rules";
 import { ENTRY_ORIGIN_EMAIL_IMPORT, ENTRY_ORIGIN_EXCEL_IMPORT } from "@/lib/transaction-semantics";
@@ -112,6 +119,8 @@ const ParsedItemSchema = z.object({
     billingDay: z.number().int().min(1).max(31).optional(),
     repaymentDay: z.number().int().min(1).max(31).optional(),
     statementAmount: z.number().finite().optional(),
+    statementOutflowTotal: z.number().finite().optional(),
+    statementInflowTotal: z.number().finite().optional(),
     statementPeriodStart: z.string().optional(),
     statementPeriodEnd: z.string().optional(),
     statementDueDate: z.string().optional(),
@@ -240,21 +249,10 @@ function buildStatementFingerprint(items: ParsedItem[], defaultAccountName?: str
 function parseDate(date?: string) {
   const raw = String(date ?? "").trim();
   if (!raw) return new Date();
-  const match = raw.match(/^(\d{4})[-\/.年](\d{1,2})[-\/.月](\d{1,2})(?:日)?(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-  if (match) {
-    return new Date(Date.UTC(
-      Number(match[1]),
-      Number(match[2]) - 1,
-      Number(match[3]),
-      Number(match[4] ?? 0),
-      Number(match[5] ?? 0),
-      Number(match[6] ?? 0),
-    ));
-  }
-  const d = new Date(raw);
-  if (!Number.isNaN(d.getTime())) return d;
+  const parsed = parseDateTimeInputToUtc(raw);
+  if (parsed) return parsed;
   // Lenient fallback for day-first ("26-02-2026") and other shapes that the
-  // year-first regex above misses; avoids silently mapping invalid dates to
+  // year-first parser misses; avoids silently mapping invalid dates to
   // "today".
   const ymd = parseFlexibleDateToYmd(raw);
   if (ymd) {
@@ -392,7 +390,12 @@ async function statementBillLockForImportedRecord(tx: Db, householdId: string, i
     billAccountIds = await getCreditBillAccountIds(tx, account);
     cache?.billAccountIdsByAccountId.set(account.id, billAccountIds);
   }
-  const statementMonth = toStatementMonth(periodEnd ?? postedDateForStatement(item, parseDate(item.date)), account.billingDay);
+  // 账单月份以对账单周期结束日所在月为准（信用卡账期命名即「账单结束日所在月」）。
+  // 不能套用当前的 account.billingDay：历史账单日的变更（如 6147 的 2018 年账单
+  // 结束于 11 日/27 日，而账户现在的账单日是 8 日）会把月份推到下一期。
+  const statementMonth = periodEnd
+    ? `${periodEnd.getUTCFullYear()}-${String(periodEnd.getUTCMonth() + 1).padStart(2, "0")}`
+    : toStatementMonth(postedDateForStatement(item, parseDate(item.date)), account.billingDay);
   return {
     storageAccountId: billAccountIds[0] ?? account.id,
     billAccountIds,
@@ -506,7 +509,10 @@ async function accountCurrencyMeta(tx: Db, accountId: string | null, cache?: Sta
 function postedDateForStatement(item: ParsedItem, fallbackDate: Date) {
   const postedDateText = normalizeDateOnlyText(item.postedDate);
   const postedDate = postedDateText ? parseDate(postedDateText) : null;
-  return postedDate && !Number.isNaN(postedDate.getTime()) ? postedDate : fallbackDate;
+  if (!postedDate || Number.isNaN(postedDate.getTime())) return fallbackDate;
+  // A statement posting date is date-only; keep the trade clock so both dates
+  // still participate in same-day ordering.
+  return resolvePostedAtUtc(fallbackDate, postedDate);
 }
 
 function normalizeAccountCell(value?: string) {
@@ -980,14 +986,21 @@ async function updateCreditAccountMeta(tx: Db, householdId: string, accountId: s
   const existing = await tx.account.findUnique({
     where: { id: accountId },
     select: {
+      id: true,
       kind: true,
+      householdId: true,
       institutionId: true,
+      groupId: true,
+      creditBillMode: true,
+      cardRole: true,
+      primaryCardId: true,
       userId: true,
       numberMasked: true,
       currency: true,
       creditLimit: true,
       billingDay: true,
       repaymentDay: true,
+      repaymentOffsetDays: true,
     },
   });
   if (!existing) return;
@@ -1005,8 +1018,6 @@ async function updateCreditAccountMeta(tx: Db, householdId: string, accountId: s
   }
   if (!existing.numberMasked && meta.cardNumberMasked) data.numberMasked = meta.cardNumberMasked;
   if (!existing.currency && meta.statementCurrency) data.currency = normalizeCurrency(meta.statementCurrency);
-  if (meta.creditLimit != null && Number(existing.creditLimit ?? NaN) !== meta.creditLimit) data.creditLimit = String(meta.creditLimit);
-  if (meta.repaymentDay && existing.repaymentDay !== meta.repaymentDay) data.repaymentDay = meta.repaymentDay;
 
   const filtered = Object.fromEntries(Object.entries(data).filter(([, value]) => value != null && value !== ""));
   if (Object.keys(filtered).length > 0) {
@@ -1016,18 +1027,71 @@ async function updateCreditAccountMeta(tx: Db, householdId: string, accountId: s
     cache?.accountBaseMetaById.delete(accountId);
   }
 
+  const becomesCreditCard = existing.kind === AccountKind.bank_credit || data.kind === AccountKind.bank_credit;
+  if (
+    becomesCreditCard &&
+    meta.creditLimit != null &&
+    Number(existing.creditLimit ?? NaN) !== meta.creditLimit &&
+    existing.cardRole !== "supplementary" &&
+    existing.creditBillMode !== "supplementary"
+  ) {
+    // 账单上的额度变化记进额度历史（以账单周期起始/结束日为生效日期），再同步账户列。
+    await ensureInitialCreditCardCreditLimitRule(tx, {
+      accountIds: [accountId],
+      creditLimit: existing.creditLimit == null ? null : Number(existing.creditLimit),
+    });
+    const limitEffectiveDate = billingDayEffectiveDateFromStatementMeta(meta);
+    await recordCreditCardCreditLimitChange(tx, {
+      accountIds: [accountId],
+      creditLimit: meta.creditLimit,
+      ...(limitEffectiveDate ? { effectiveDate: limitEffectiveDate } : {}),
+      timeZone: await getHouseholdTimeZone(householdId),
+    });
+    await syncCreditCardCreditLimitsFromRules(tx, { accountIds: [accountId] });
+  }
   const billingDay = billingDayFromStatementMeta(meta);
-  if ((existing.kind === AccountKind.bank_credit || data.kind === AccountKind.bank_credit) && billingDay) {
+  const metaRepaymentDay = meta.repaymentDay ?? null;
+  if (becomesCreditCard && (billingDay || metaRepaymentDay != null)) {
+    // 当前账单日 / 还款日只从规则表读（账户列仅为派生缓存）。
+    const billIds = await getCreditBillAccountIds(tx, existing);
+    const storageAccountId = billIds[0] ?? accountId;
+    const currentRule = await loadCreditCardBillingRuleState(tx, storageAccountId);
+    const ruleBillingDay = billingDay ?? currentRule.billingDay ?? normalizeCreditCardBillingDay(existing.billingDay) ?? 1;
     const effectiveDate = billingDayEffectiveDateFromStatementMeta(meta);
+    const currentRuleHasRepayment =
+      currentRule.repaymentDay != null || currentRule.repaymentOffsetDays != null;
+    // 老账户的还款日只在账户列里：规则表还没有还款日时以账户列为基线，随后迁进规则表。
+    const baselineRepaymentDay = currentRuleHasRepayment
+      ? currentRule.repaymentDay
+      : normalizeCreditCardBillingDay(existing.repaymentDay);
+    const baselineRepaymentOffsetDays = currentRuleHasRepayment
+      ? currentRule.repaymentOffsetDays
+      : existing.repaymentOffsetDays;
     await ensureInitialCreditCardBillingDayRules(tx, {
       accountIds: [accountId],
-      billingDay,
+      billingDay: ruleBillingDay,
+      repaymentDay: baselineRepaymentDay,
+      repaymentOffsetDays: baselineRepaymentOffsetDays,
+    });
+    // 老账户的还款日只在账户列里：先迁进规则表，后续同步才不会被清掉。
+    await seedCreditCardRepaymentIntoRules(tx, {
+      accountIds: [accountId],
+      repaymentDay: baselineRepaymentDay,
+      repaymentOffsetDays: baselineRepaymentOffsetDays,
     });
     if (effectiveDate) {
       await recordCreditCardBillingDayChange(tx, {
         accountIds: [accountId],
-        billingDay,
+        billingDay: ruleBillingDay,
         effectiveDate,
+        ...(metaRepaymentDay != null ? { repaymentDay: metaRepaymentDay, repaymentOffsetDays: null } : {}),
+      });
+    } else if (metaRepaymentDay != null && metaRepaymentDay !== baselineRepaymentDay) {
+      await recordCreditCardBillingDayChange(tx, {
+        accountIds: [accountId],
+        billingDay: ruleBillingDay,
+        repaymentDay: metaRepaymentDay,
+        repaymentOffsetDays: null,
       });
     }
     await syncCreditCardBillingDaysFromRules(tx, { accountIds: [accountId] });
@@ -1163,10 +1227,19 @@ async function ensureAccountIdUncached(
     const created = await tx.account.create({ data: accountData });
     // New accounts must be visible to later in-request lookups.
     if (cache) cache.importAccountList = null;
+    if (isCreditCard && _meta?.creditLimit != null) {
+      await ensureInitialCreditCardCreditLimitRule(tx, {
+        accountIds: [created.id],
+        creditLimit: _meta.creditLimit,
+      });
+      await syncCreditCardCreditLimitsFromRules(tx, { accountIds: [created.id] });
+    }
     if (isCreditCard && parsedBillingDay) {
       await ensureInitialCreditCardBillingDayRules(tx, {
         accountIds: [created.id],
         billingDay: parsedBillingDay,
+        repaymentDay: _meta?.repaymentDay ?? null,
+        repaymentOffsetDays: null,
       });
       const effectiveDate = billingDayEffectiveDateFromStatementMeta(_meta);
       if (effectiveDate) {
@@ -1174,6 +1247,7 @@ async function ensureAccountIdUncached(
           accountIds: [created.id],
           billingDay: parsedBillingDay,
           effectiveDate,
+          ...(_meta?.repaymentDay != null ? { repaymentDay: _meta.repaymentDay, repaymentOffsetDays: null } : {}),
         });
       }
       await syncCreditCardBillingDaysFromRules(tx, { accountIds: [created.id] });
@@ -1233,16 +1307,15 @@ function buildNote(item: ParsedItem) {
 
 /**
  * 批量快路径判定（2026-11-04 用户：「有没有新方案能提升导入速度，不用一行一行的添加」）。
- * 只收普通「支出/收入」行：转账/投资（双分行）、分类学习行一律走原逐行路径，保证行为
- * 等价。银行借记卡 CSV 与信用卡邮件账单的绝大多数行都命中快路径。
+ * 普通「支出/收入」与「转账」都可以整批写入，只有投资行（要按账户类型补基金字段）走逐行路径。
+ *
+ * 2026-12-10（用户：「慢的原因是一条一条地导入」）：转账行也纳入批量。实测该账簿 60 天内
+ * excel_import 的转账行 3816 条，普通支出只有 815 条 —— 越像「银行流水」的账单，逐行写的
+ * 占比越高。逐行的代价不是 SQL 本身，而是每行一次数据库往返（局域网单次 5-10ms），
+ * 200 行实测 2831ms，同规模的普通收支行只要 465ms。
  */
 function canFastPathItem(item: ParsedItem) {
-  if (item.type !== "expense" && item.type !== "income") return false;
-  // 用户改过分类/机构时慢路径会写「学习规则」，这两个副作用不能在批量插入里丢。
-  if (item.categoryUserEdited || item.institutionUserEdited) return false;
-  // 账单期字段（statementAmount/periodStart/...）只影响导入后的账单锁定，不写 TxRecord：
-  // 批量插入后按行算锁即可，不必再把整张信用卡账单退回逐行 create。
-  return true;
+  return item.type === "expense" || item.type === "income" || item.type === "transfer";
 }
 
 /**
@@ -1312,6 +1385,117 @@ async function buildPlainExpenseIncomeData(
     originalCurrency: settlementCurrency,
     originalAmount: settlementAmount,
   };
+}
+
+/**
+ * 快路径的「转账」data 构造 —— 与 createTransactionFromItem 的 shouldUseDoubleEntry 分支
+ * **1:1**（两处改动必须同步）。转账只写一条带 toAccountId 的记录，不生成第二条分录。
+ *
+ * 与逐行分支唯一的差别是副作用：逐行分支在 create 之后会补做学习规则，这里交给调用方
+ * 插入后统一处理（applyUserEditLearningRules），顺序不影响结果。
+ */
+async function buildTransferData(
+  tx: Db,
+  householdId: string,
+  item: ParsedItem,
+  defaultAccountName: string | undefined,
+  options: ImportOptions,
+): Promise<Record<string, unknown>> {
+  const date = parseDate(item.date);
+  const confirmDate = postedDateForStatement(item, date);
+  const lookupCache = options.lookupCache;
+  const counterpartyInstitution = await resolveInstitution(tx, householdId, item.institution, lookupCache);
+  const note = buildNote(item);
+  const amountAbs = Number.isFinite(item.amount) ? Math.abs(item.amount) : 0;
+  const fromAccountName = normalizeAccountCell(item.fromAccount);
+  const toAccountName = pickAccountName(item.toAccount, pickAccountName(item.account, defaultAccountName));
+  // 转账不自动建账户（银行流水里的转入/转出必须对得上已有账户），勾选「创建往来款账户」时
+  // 只允许按活动类型提示建信用卡/贷款。
+  const transferAccountOptions = { ...options, autoCreateAccounts: false };
+  const counterKindHint = item.type === "transfer" ? importCounterKindFromCategory(item.category) : null;
+  const fromKindHint = item.transferDirection === "in" ? counterKindHint ?? undefined : undefined;
+  const toKindHint = item.transferDirection === "out" ? counterKindHint ?? undefined : undefined;
+
+  const [fromAccountId, toAccountId] = await Promise.all([
+    ensureAccountId(tx, householdId, fromAccountName, undefined, transferAccountOptions, fromKindHint, true),
+    ensureAccountId(tx, householdId, toAccountName, undefined, transferAccountOptions, toKindHint, true),
+  ]);
+  if (!fromAccountId || !toAccountId) {
+    throw new Error("转账账户未匹配，不能导入");
+  }
+
+  const statementMonth = await statementMonthForAccountId(tx, fromAccountId, confirmDate, lookupCache);
+  const [fromCurrencyMeta, toCurrencyMeta] = await Promise.all([
+    accountCurrencyMeta(tx, fromAccountId, lookupCache),
+    accountCurrencyMeta(tx, toAccountId, lookupCache),
+  ]);
+  const transactionCurrency = fromCurrencyMeta && toCurrencyMeta
+    ? resolveSameCurrencyTransfer(fromCurrencyMeta, toCurrencyMeta)
+    : normalizeCurrency(fromCurrencyMeta?.currency ?? toCurrencyMeta?.currency);
+
+  return {
+    type: item.type,
+    date,
+    postedAt: confirmDate,
+    amount: -amountAbs,
+    accountId: fromAccountId,
+    accountName: fromAccountName || "未识别账户",
+    toAccountId,
+    toAccountName: toAccountName || "未识别账户",
+    householdId,
+    note,
+    confirmDate: item.postedDate ? confirmDate : undefined,
+    counterpartyInstitutionId: counterpartyInstitution.id,
+    counterpartyInstitutionName: counterpartyInstitution.name,
+    statementMonth: statementMonth ?? undefined,
+    importBatchId: options.importBatchId ?? undefined,
+    source: options.importBatchId ? "statement_import" : "manual",
+    entryOrigin: options.importBatchId ? ENTRY_ORIGIN_EMAIL_IMPORT : ENTRY_ORIGIN_EXCEL_IMPORT,
+    currency: transactionCurrency,
+  };
+}
+
+/**
+ * 批量快路径插入后，为「预览里改过分类/机构」的行补做学习规则（与 createTransactionFromItem
+ * 的逐行副作用 1:1）。只对 edited 行生效，普通行零额外写；规则写失败只记日志，不能否定
+ * 已经落库的流水。
+ */
+async function applyUserEditLearningRules(
+  tx: Db,
+  householdId: string,
+  item: ParsedItem,
+  data: Record<string, unknown>,
+) {
+  try {
+    const categoryId = (data.categoryId as string | null) ?? null;
+    const categoryName = (data.categoryName as string | null) ?? null;
+    if (item.categoryUserEdited && categoryId && categoryName && (item.type === "income" || item.type === "expense")) {
+      await upsertStatementCategoryRuleFromTx(tx, {
+        householdId,
+        type: item.type,
+        categoryId,
+        categoryName,
+        counterpartyInstitutionName: (data.counterpartyInstitutionName as string | null) ?? null,
+        paymentChannelName: null,
+        source: "user_statement_preview_edit",
+        note: (data.note as string | null) ?? null,
+      });
+    }
+    const institutionId = (data.counterpartyInstitutionId as string | null) ?? null;
+    const institutionName = (data.counterpartyInstitutionName as string | null) ?? null;
+    if (item.institutionUserEdited && institutionId && institutionName) {
+      await upsertStatementInstitutionRuleFromUserEdit(tx, {
+        householdId,
+        institutionId,
+        institutionName,
+        keyword: sourceKeywordForInstitutionLearning(item),
+        transactionType: item.type === "income" || item.type === "expense" ? item.type : "any",
+        source: "user_statement_preview_institution_edit",
+      });
+    }
+  } catch (error) {
+    console.warn("Failed to learn statement rules after bulk import:", error);
+  }
 }
 
 async function createTransactionFromItem(tx: Db, householdId: string, item: ParsedItem, defaultAccountName?: string, options: ImportOptions = { autoCreateAccounts: true }) {
@@ -1388,6 +1572,7 @@ async function createTransactionFromItem(tx: Db, householdId: string, item: Pars
       data: {
         type: item.type as any,
         date,
+        postedAt: confirmDate,
         amount: -amountAbs,
         accountId: fromAccountId ?? undefined,
         accountName: fromAccountName || "未识别账户",
@@ -1458,7 +1643,7 @@ async function createTransactionFromItem(tx: Db, householdId: string, item: Pars
     data: {
       type: item.type as any,
       date,
-      postedAt: item.type === "expense" || item.type === "income" ? confirmDate : null,
+      postedAt: confirmDate,
       amount,
       accountId: accountId ?? "",
       accountName: currencyMeta?.name || accountName || "未识别账户",
@@ -1686,6 +1871,11 @@ export async function POST(req: Request) {
   const errors: Array<{ index: number; rawText: string; error: string }> = [];
   const statementBillLocks: StatementBillLock[] = [];
   const mailSource = parse.data.mailSource;
+  // 账单期金额锁定只认「完整的邮件账单导入」：mailSource 标识邮件账单，且该行必须带
+  // 本期应还金额（summary 完整解析才拿得到）。Excel / 手工上传文件（含 PDF/CSV）没有
+  // 完整账单摘要，无法确定本期应还金额，不能写入 BillOverride / 锁账期。
+  const canLockStatementBill = (item: ParsedItem) =>
+    Boolean(mailSource) && Number.isFinite(item._meta?.statementAmount);
   const statementFingerprint = mailSource ? buildStatementFingerprint(items, defaultAccountName) : "";
   let importBatchId: string | null = null;
 
@@ -1727,70 +1917,85 @@ export async function POST(req: Request) {
     if (createdRecord.toAccountId) touchedAccountIds.add(createdRecord.toAccountId);
   };
 
-  // 批量快路径（2026-11-04 用户：「不用一行一行的添加」）：普通支出/收入行预热缓存后
-  // 整批 createManyAndReturn 一次插入（返回 id，标签仍整批挂）。双分行/投资/分类学习行
-  // 走原逐行路径；快路径抛错时**未插入的行**整组回退逐行（createManyAndReturn 是单条
-  // 语句，失败即整块未插入，不会产生半批）。
-  // 邮件账单（mailSource）同样走快路径：行数据与逐行分支 1:1（source/entryOrigin/
-  // importBatchId 都由 options.importBatchId 推出），账单期字段只影响下方的锁。
+  // 批量快路径（2026-11-04 用户：「不用一行一行的添加」）：普通支出/收入/转账行预热缓存后
+  // 整批 createManyAndReturn 一次插入（返回 id，标签仍整批挂）。投资行走原逐行路径。
+  // 2026-12-10：把「用户改过分类/机构」的普通行也纳入批量（以前整批逐行 create 是导入慢的
+  // 主因），两个学习规则副作用改在插入后补做（applyUserEditLearningRules）。
+  // 关键：预热/构造逐行隔离 —— 单行解析失败只把该行退回慢路径，不再从 0 整批回退；
+  // 只有整块 createManyAndReturn 一条语句失败（=整块未插入）时才把该块整体退回逐行。
+  // 邮件账单（mailSource）同样走快路径：行数据与逐行分支 1:1。
   const slowIdx: number[] = [];
   {
     const fastIdx: number[] = [];
     for (let i = 0; i < items.length; i++) (canFastPathItem(items[i]) ? fastIdx : slowIdx).push(i);
     if (fastIdx.length > 0) {
-      let doneCount = 0;
-      try {
-        // 预热缓存：账户/机构/分类按去重键各查一次，随后每行 0 次查询。
-        for (const i of fastIdx) {
+      const FAST_CHUNK = 500;
+      for (let start = 0; start < fastIdx.length; start += FAST_CHUNK) {
+        const chunk = fastIdx.slice(start, start + FAST_CHUNK);
+        const datas: Record<string, unknown>[] = [];
+        const chunkIdx: number[] = [];
+        for (const i of chunk) {
           const item = items[i];
-          await resolveInstitution(prisma, householdId, item.institution, options.lookupCache);
-          await ensureAccountId(prisma, householdId, pickAccountName(item.account, defaultAccountName), item._meta, options);
-          await resolveCategorySnapshotCached(prisma, householdId, {
-            categoryName: item.category,
-            type: item.type === "income" ? "income" : item.type === "expense" ? "expense" : null,
-          }, options.lookupCache);
-        }
-        const FAST_CHUNK = 500;
-        for (let start = 0; start < fastIdx.length; start += FAST_CHUNK) {
-          const chunk = fastIdx.slice(start, start + FAST_CHUNK);
-          const datas: Record<string, unknown>[] = [];
-          for (const i of chunk) {
-            datas.push(await buildPlainExpenseIncomeData(prisma, householdId, items[i], defaultAccountName, options));
+          try {
+            if (item.type === "transfer") {
+              // 转账两侧账户/账单月/币种解析都走同一个 lookupCache，逐行只剩纯 JS。
+              datas.push(await buildTransferData(prisma, householdId, item, defaultAccountName, options));
+              chunkIdx.push(i);
+              continue;
+            }
+            // 预热缓存：账户/机构/分类按去重键各查一次，随后每行 0 次查询。
+            await resolveInstitution(prisma, householdId, item.institution, options.lookupCache);
+            await ensureAccountId(prisma, householdId, pickAccountName(item.account, defaultAccountName), item._meta, options);
+            await resolveCategorySnapshotCached(prisma, householdId, {
+              categoryName: item.category,
+              type: item.type === "income" ? "income" : item.type === "expense" ? "expense" : null,
+            }, options.lookupCache);
+            datas.push(await buildPlainExpenseIncomeData(prisma, householdId, item, defaultAccountName, options));
+            chunkIdx.push(i);
+          } catch {
+            // 单行解析/建账户失败：交给下方慢路径逐行处理并回报该行错误，不影响本块其它行。
+            slowIdx.push(i);
           }
-          const inserted = await prisma.txRecord.createManyAndReturn({
+        }
+        if (datas.length === 0) continue;
+
+        let inserted: Array<{ id: string }>;
+        try {
+          inserted = await prisma.txRecord.createManyAndReturn({
             data: datas as any,
             select: { id: true },
           });
-          inserted.forEach((row: { id: string }, k: number) => {
-            const item = items[chunk[k]];
-            pushCreatedRecord(item, { id: row.id, accountId: (datas[k].accountId as string) ?? null, toAccountId: null });
-          });
-          // 先记账已插入，再算账单锁：锁查询万一抛错，回退逐行路径不能把这一块重插一遍。
-          doneCount += chunk.length;
-          // 账单期锁定与插库解耦：插入是整批一条语句，锁只按「账户 + 账单月」去重后
-          // 由 lockImportedStatementBills 统一 upsert，逐行算锁不会产生额外写。
-          for (let k = 0; k < chunk.length; k += 1) {
-            const statementBillLock = await statementBillLockForImportedRecord(prisma, householdId, items[chunk[k]], {
-              accountId: (datas[k].accountId as string) ?? null,
-              toAccountId: null,
-            }, options.lookupCache);
-            if (statementBillLock) statementBillLocks.push(statementBillLock);
-          }
+        } catch {
+          // 整块一条语句失败 = 这一块一行都没插入，安全地整块退回逐行（保留逐行错误上报）。
+          for (const i of chunkIdx) slowIdx.push(i);
+          continue;
         }
-      } catch {
-        // 快路径失败：未插入的行走原逐行路径（错误信息逐行回报，与旧行为一致）。
-        for (const i of fastIdx.slice(doneCount)) {
-          const item = items[i];
+        inserted.forEach((row: { id: string }, k: number) => {
+          const item = items[chunkIdx[k]];
+          // 转账的 toAccountId 也要报给客户端（否则对手账户余额不刷新），与逐行分支一致。
+          pushCreatedRecord(item, {
+            id: row.id,
+            accountId: (datas[k].accountId as string) ?? null,
+            toAccountId: (datas[k].toAccountId as string) ?? null,
+          });
+        });
+        // 账单期锁定与插库解耦：插入是整批一条语句，锁只按「账户 + 账单月」去重后由
+        // lockImportedStatementBills 统一 upsert；学习规则只对 edited 行补做。
+        // 非邮件导入（canLockStatementBill=false）不落任何锁；这两步在行已插入
+        // 之后，失败只记日志，不能让整个导入 500（否则数据已入库却报错）。
+        for (let k = 0; k < chunkIdx.length; k += 1) {
+          const item = items[chunkIdx[k]];
           try {
-            const createdRecord = await createTransactionFromItem(prisma, householdId, item, defaultAccountName, options);
-            pushCreatedRecord(item, createdRecord);
-            const statementBillLock = await statementBillLockForImportedRecord(prisma, householdId, item, {
-              accountId: createdRecord.accountId,
-              toAccountId: createdRecord.toAccountId,
-            }, options.lookupCache);
-            if (statementBillLock) statementBillLocks.push(statementBillLock);
-          } catch (err) {
-            errors.push({ index: i, rawText: item.rawText, error: err instanceof Error ? err.message : "导入失败" });
+            if (canLockStatementBill(item)) {
+              const statementBillLock = await statementBillLockForImportedRecord(prisma, householdId, item, {
+                accountId: (datas[k].accountId as string) ?? null,
+                toAccountId: (datas[k].toAccountId as string) ?? null,
+              }, options.lookupCache);
+              if (statementBillLock) statementBillLocks.push(statementBillLock);
+            }
+            await applyUserEditLearningRules(prisma, householdId, item, datas[k]);
+          } catch (error) {
+            console.warn("Failed to compute statement bill lock / learning rule after bulk import:", error);
           }
         }
       }
@@ -1802,11 +2007,13 @@ export async function POST(req: Request) {
     try {
       const createdRecord = await createTransactionFromItem(prisma, householdId, item, defaultAccountName, options);
       pushCreatedRecord(item, createdRecord);
-      const statementBillLock = await statementBillLockForImportedRecord(prisma, householdId, item, {
-        accountId: createdRecord.accountId,
-        toAccountId: createdRecord.toAccountId,
-      }, options.lookupCache);
-      if (statementBillLock) statementBillLocks.push(statementBillLock);
+      if (canLockStatementBill(item)) {
+        const statementBillLock = await statementBillLockForImportedRecord(prisma, householdId, item, {
+          accountId: createdRecord.accountId,
+          toAccountId: createdRecord.toAccountId,
+        }, options.lookupCache);
+        if (statementBillLock) statementBillLocks.push(statementBillLock);
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : "导入失败";
       errors.push({ index: i, rawText: item.rawText, error: msg });

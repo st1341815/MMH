@@ -12,7 +12,8 @@ import { CalcInput } from "@/components/CalcInput";
 import { ClearableNoteField } from "@/components/ClearableNoteField";
 import { notifySmartSelectOptionCreated, SmartSelect, type SmartSelectOption } from "@/components/SmartSelect";
 import { CurrencySmartSelect } from "@/components/CurrencySmartSelect";
-import { notifySettingsDataChanged, type SettingsDataScope } from "@/lib/client/settingsCache";
+import { fetchSettingsAccountData, notifySettingsDataChanged, type SettingsDataScope } from "@/lib/client/settingsCache";
+import { accountNumberTail } from "@/lib/account-display";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { CURRENCY_OPTIONS, normalizeCurrency } from "@/lib/currency";
 import { institutionFullName } from "@/lib/institution-display";
@@ -804,8 +805,13 @@ export function EntityCreateForm(props: EntityCreateFormProps) {
   }, [mode, open, initSignature, runInitForm]);
 
   useEffect(() => {
-    // 只同步下拉数据源，不碰用户已填内容。
-    if (mode === "compact" && compactNestedFieldData) setNestedFieldData(compactNestedFieldData);
+    // 只同步下拉数据源，不碰用户已填内容；调用方未提供主卡列表时保留兜底拉取的结果。
+    if (mode !== "compact" || !compactNestedFieldData) return;
+    setNestedFieldData((prev) => (
+      "primaryCardId" in compactNestedFieldData || !prev.primaryCardId
+        ? compactNestedFieldData
+        : { ...compactNestedFieldData, primaryCardId: prev.primaryCardId }
+    ));
   }, [mode, compactNestedFieldData]);
 
   useEffect(() => {
@@ -821,9 +827,52 @@ export function EntityCreateForm(props: EntityCreateFormProps) {
   }, [mode, layout, props.open, initSignature, runInitForm]);
 
   useEffect(() => {
-    // 只同步下拉数据源，不碰用户已填内容。
-    if (mode === "full" && fieldData) setNestedFieldData(fieldData);
+    // 只同步下拉数据源，不碰用户已填内容；调用方未提供主卡列表时保留兜底拉取的结果。
+    if (mode !== "full" || !fieldData) return;
+    setNestedFieldData((prev) => (
+      "primaryCardId" in fieldData || !prev.primaryCardId
+        ? fieldData
+        : { ...fieldData, primaryCardId: prev.primaryCardId }
+    ));
   }, [mode, fieldData]);
+
+  // 附属卡主卡候选：设置页会显式传 primaryCardId；记账弹窗等嵌套入口只传机构/分组等，
+  // 缺主卡列表时统一从设置账户数据兜底（口径同设置页：同账簿非附属卡信用卡，带机构 id）。
+  const accountFormVisible = entityType === "account" && (
+    mode === "compact" ? Boolean(open) : layout === "modal" ? Boolean(props.open) : true
+  );
+  const providedPrimaryCards = (fieldData ?? compactNestedFieldData)?.primaryCardId;
+  useEffect(() => {
+    if (!accountFormVisible || providedPrimaryCards) return;
+    let cancelled = false;
+    fetchSettingsAccountData()
+      .then((data) => {
+        if (cancelled) return;
+        const accounts = (data.accounts ?? []) as Array<{
+          id: string;
+          name?: string | null;
+          kind?: string | null;
+          creditBillMode?: string | null;
+          cardRole?: string | null;
+          numberMasked?: string | null;
+          institutionId?: string | null;
+        }>;
+        const primaryCards = accounts
+          .filter((account) => account.kind === "bank_credit" && account.creditBillMode !== "supplementary" && account.cardRole !== "supplementary")
+          .map((account) => {
+            const name = String(account.name ?? "");
+            const tail = accountNumberTail(account.numberMasked);
+            return {
+              id: account.id,
+              name: tail && !name.includes(tail) ? `${name} · ${tail}` : name,
+              institutionId: account.institutionId ?? null,
+            };
+          });
+        setNestedFieldData((prev) => (prev.primaryCardId ? prev : { ...prev, primaryCardId: primaryCards }));
+      })
+      .catch(() => null);
+    return () => { cancelled = true; };
+  }, [accountFormVisible, providedPrimaryCards]);
 
   /** Determine if the type selector should be shown in compact mode */
   const shouldHideType = !typeKey
@@ -919,7 +968,7 @@ export function EntityCreateForm(props: EntityCreateFormProps) {
   }
 
   // 勾选「多币种父账户」后，币种/卡号/账单日/期初余额都无意义（父账户不记账）。
-  // 只有资金账户（含信用卡）允许父子层级（2026-10-20 用户裁定）。
+  // 只有资金账户（现金、借记卡、电子钱包）允许父子层级；信用卡不参与（2026-12-18 用户裁定）。
   const aggregateAccountKind = form.kind || form.type || extraFields?.kind || defaultType;
   const isAggregateMode =
     entityType === "account" &&
@@ -1336,14 +1385,14 @@ export function EntityCreateForm(props: EntityCreateFormProps) {
     return renderEntityCreatePortal(
         <ModalLayer className="app-modal-backdrop">
           <div className="app-modal-panel max-w-sm">
-            <div className="modal-header">
+            <div className="modal-header shrink-0">
               <div className="text-sm font-semibold text-slate-800">{displayTitle}</div>
               <button title={t("entityForm.close")} aria-label={t("entityForm.close")} type="button" onClick={onClose}
                 className="secondary-button inline-flex h-8 w-8 shrink-0 items-center justify-center px-0">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form className="p-4 space-y-3" onSubmit={onSubmit}>
+            <form className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4" onSubmit={onSubmit}>
               {notice ? (
                 <div className="rounded-lg border border-sky-100 bg-sky-50 px-3 py-2 text-xs leading-5 text-sky-800">
                   {notice}

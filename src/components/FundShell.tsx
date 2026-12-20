@@ -63,7 +63,7 @@ import { RebuildMoneyIncomeButton } from "@/components/RebuildMoneyIncomeButton"
 
 import { AddNavButton } from "@/components/AddNavButton";
 
-import { AdvancedDataTable, AdvancedDataTableSelectionBadge, ROW_ACTION_BUTTON_BOX_CLASS, type AdvancedDataTableColumn, type AdvancedDataTableSummaryRow } from "@/components/AdvancedDataTable";
+import { AdvancedDataTable, AdvancedDataTableSelectionBadge, ROW_ACTION_BUTTON_BOX_CLASS, TRANSACTION_DATE_DESC_SORT, type AdvancedDataTableColumn, type AdvancedDataTableSummaryRow } from "@/components/AdvancedDataTable";
 import { HANDSET_HIDDEN_CLASS, ViewExcelImportMenuButton, exportRowsToXlsx } from "@/components/ViewExcelImportMenuButton";
 import { DetailTablePaginationControls } from "@/components/DetailTablePaginationControls";
 
@@ -1756,13 +1756,37 @@ export function FundShell(props: Props) {
     return fmtDate(entry?.date);
   }, [d.allEntries, refundLinkAllocation]);
 
+  /**
+   * 清仓视图的明细只到清仓日为止：同一只基金清仓后重新建仓的新一轮流水
+   * 属于持仓周期，不能混进清仓记录里。多次清仓取最近一次作为上界。
+   */
+  const clearedCycleEndByAsset = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const position of d.clearedPositions ?? []) {
+      const key = positionAssetKey(position);
+      const end = fmtDate(position?.clearedDate);
+      if (!key || !end) continue;
+      const prev = map.get(key);
+      if (!prev || end > prev) map.set(key, end);
+    }
+    return map;
+  }, [d.clearedPositions, positionAssetKey]);
+
   const filtered = useMemo(() => {
     const source = showAllRecords
       ? d.allEntries ?? []
       : fundCode
         ? d.allEntries.filter((e: any) => entryAssetKey(e) === fundCode)
         : isWealthAccount ? d.allEntries ?? [] : [];
-    return source
+    const inCycle = showCleared
+      ? source.filter((e: any) => {
+          const end = fundCode
+            ? clearedCycleEndByAsset.get(fundCode)
+            : clearedCycleEndByAsset.get(entryAssetKey(e));
+          return Boolean(end) && fundApplyDateOf(e) <= end!;
+        })
+      : source;
+    return [...inCycle]
       .sort((a: any, b: any) => {
         const byApplyDate = fundApplyDateOf(b).localeCompare(fundApplyDateOf(a));
         if (byApplyDate !== 0) return byApplyDate;
@@ -1770,7 +1794,7 @@ export function FundShell(props: Props) {
         if (byCreatedAt !== 0) return byCreatedAt;
         return String(b.id ?? "").localeCompare(String(a.id ?? ""));
       });
-  }, [d.allEntries, entryAssetKey, fundApplyDateOf, fundCode, isWealthAccount, showAllRecords]);
+  }, [clearedCycleEndByAsset, d.allEntries, entryAssetKey, fundApplyDateOf, fundCode, isWealthAccount, showAllRecords, showCleared]);
   const filteredAssetKeysById = useMemo(() => {
     const keysById = new Map<string, string | string[]>();
     for (const entry of filtered as any[]) {
@@ -2583,6 +2607,12 @@ export function FundShell(props: Props) {
 
   const batchTargetIds = useMemo(() => Array.from(selectedIds).filter((id) => filteredByColumnsIdSet.has(id)), [selectedIds, filteredByColumnsIdSet]);
 
+  /** 批量公式的取数行：勾选中的明细行（引用名来自明细表的数字列）。 */
+  const batchSelectedRows = useMemo(() => {
+    const idSet = new Set(batchTargetIds);
+    return filteredByColumns.filter((entry: any) => idSet.has(String(entry?.id ?? "")));
+  }, [batchTargetIds, filteredByColumns]);
+
   /**
    * 基金明细行的现金方向（与明细「金额」列的符号无关：申购金额是正数但钱是出去的）：
    * 正 = 进本账户（赎回 / 分红 / 申购退款 / 货基收益），负 = 出（申购 / 定投 / 转换入）。
@@ -2853,8 +2883,59 @@ export function FundShell(props: Props) {
 
 
 
-  async function applyBatchDelete() {
+  /**
+   * 逐行落值（{列名} 公式各行算出的数不同时走它）：与 applyBatch 同一个端点，
+   * 服务端的联动重算（feeRate→手续费、份额/持仓重算、余额重折）原样触发。
+   */
+  async function applyBatchRows(field: FundBatchField, values: Array<{ id: string; value: string }>) {
 
+    if (values.length === 0) throw new Error(t("stockPanel.error.selectRowsFirst"));
+
+    const updates = values.map((item) => {
+
+      if (field === "fundFee") return { id: item.id, fundFee: item.value };
+
+      if (field === "feeRate") return { id: item.id, feeRate: item.value };
+
+      if (field === "amount") return { id: item.id, amount: item.value };
+
+      // 其余字段（账户 / 日期偏移 / 标签 / 备注）不会出现逐行差异，不需要到这里。
+
+      throw new Error(t("stockPanel.error.batchUpdateFailed"));
+
+    });
+
+    const res = await fetch("/api/v1/entries/batch-update", {
+
+      method: "POST",
+
+      headers: { "Content-Type": "application/json" },
+
+      body: JSON.stringify({ updates }),
+
+    });
+
+    const data = await res.json().catch(() => ({ ok: false, error: t("stockPanel.error.batchUpdateFailed") }));
+
+    if (!res.ok || !data.ok) throw new Error(data.error ?? t("stockPanel.error.batchUpdateFailed"));
+
+    setSelectedIds((prev) => {
+
+      const next = new Set(prev);
+
+      values.forEach((item) => next.delete(item.id));
+
+      return next;
+
+    });
+
+    dispatchFinanceDataChanged({ reason: "fund-batch-update" });
+
+    return t("stockPanel.updatedCount", { count: data.updatedCount ?? 0 });
+
+  }
+
+  async function applyBatchDelete() {
     const ids = batchTargetIds;
 
     if (ids.length === 0 || batchDeleting) return;
@@ -3474,6 +3555,16 @@ export function FundShell(props: Props) {
               fundArrivalAmount: editableInvestmentEntry.fundArrivalAmount != null ? toNumber(editableInvestmentEntry.fundArrivalAmount) : null,
               refundAmount: editableInvestmentEntry.refundAmount != null ? toNumber(editableInvestmentEntry.refundAmount) : null,
               realizedProfit: editableInvestmentEntry.realizedProfit != null ? toNumber(editableInvestmentEntry.realizedProfit) : null,
+              tagIds: entryTagsOf(editableInvestmentEntry)
+                .map((et: any) => et.tagId ?? et.id ?? "")
+                .filter(Boolean),
+              tags: entryTagsOf(editableInvestmentEntry)
+                .map((et: any) => ({
+                  id: et.tagId ?? et.id ?? "",
+                  name: et.Tag?.name ?? et.name ?? "",
+                  color: et.Tag?.color ?? et.color ?? null,
+                }))
+                .filter((tag) => !!tag.id),
             }}
             openSignal={detailEditSignal && detailEditSignal.id === e.id ? detailEditSignal.value : undefined}
             accountId={selectedAccount?.id ?? ""}
@@ -4051,7 +4142,11 @@ export function FundShell(props: Props) {
                   targetLabel={t("stockPanel.selected")}
                   buttonTitle={t("common.edit")}
                   buttonClassName="h-6 w-6 rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center [&_svg]:h-3.5 [&_svg]:w-3.5"
+                  referenceColumns={detailAdvancedColumns}
+                  referenceRows={batchSelectedRows}
+                  getRowId={(entry: any) => String(entry?.id ?? "")}
                   onApply={applyBatch}
+                  onApplyRows={applyBatchRows}
                 />
 
                 <button
@@ -4374,6 +4469,7 @@ export function FundShell(props: Props) {
 
           <AdvancedDataTable
             storageKey="mmh_fund_shell_detail_advanced_table_v1"
+            defaultSort={TRANSACTION_DATE_DESC_SORT}
             resetKey={`${accountId}:${showAllRecords ? "all" : fundCode || "none"}:${showCleared ? "cleared" : "detail"}`}
             columns={detailAdvancedColumns}
             rows={filteredByColumns}

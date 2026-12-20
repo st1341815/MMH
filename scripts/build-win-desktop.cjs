@@ -13,7 +13,9 @@
 //   6. generate prisma/native-init.sql + scripts/init-sqlite.cjs in the stage
 //   7. prune better-sqlite3 prebuilds to win32-x64 (N-API, one binary for both runtimes)
 //   8. verify better-sqlite3 loads under the build Node
-//   9. electron-builder --win nsis -> release-artifacts/win/dist/mmh-win-setup-v<ver>-x64.exe (+ .blockmap + latest.yml)
+//   9. electron-builder --win --dir --x64 -> resources/app zip + mmh-app-latest.json
+//  10. 仅整十版本 / 必须换壳时（scripts/lib/win-release-shape.cjs）：再跑 NSIS，
+//      产出 release-artifacts/win/dist/mmh-win-setup-v<ver>-x64.exe (+ .blockmap + latest.yml)
 //
 // No portable Node runtime is staged: the shell runs server.js on Electron's own
 // binary in ELECTRON_RUN_AS_NODE mode (see electron/main.cjs).
@@ -23,6 +25,12 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
+const {
+  detectWinReleaseShape,
+  electronBuilderVersion,
+  installerExeName,
+  payloadZipName,
+} = require("./lib/win-release-shape.cjs");
 
 const root = path.resolve(__dirname, "..");
 // When this script is driven through the sandbox's spawnSync shim (sync-shim.cjs),
@@ -147,6 +155,21 @@ function pruneStagedApp(dir) {
     removeDirOrQuarantine(path.join(dir, name), `${path.basename(dir)}-${name}`);
   }
   removeDirOrQuarantine(path.join(dir, ".next", "cache"), `${path.basename(dir)}-.next-cache`);
+  removeDirOrQuarantine(path.join(dir, ".next", "dev"), `${path.basename(dir)}-.next-dev`);
+  // Next's standalone trace picks up repo-root scratch directories such as
+  // _tmp_build_prune_hold / _tmp_winbuild (they contain whole old builds).
+  // 0.2.00 shipped 1466 such junk files because prune only knew a fixed list,
+  // slowing update extraction and first boot. Drop every _tmp_* / quarantine
+  // directory at the app root rather than naming them one by one.
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry.startsWith("_tmp_") || entry === "_mmh-build-prune") {
+        removeDirOrQuarantine(path.join(dir, entry), `${path.basename(dir)}-${entry}`);
+      }
+    }
+  } catch {
+    // best effort; the prune gate below still validates what remains
+  }
 }
 
 function step(message) {
@@ -275,6 +298,7 @@ if (!canReuseStage) {
 } else {
   console.log("Reusing existing staged standalone app (--reuse-stage).");
 }
+pruneStagedApp(stageAppDir);
 fs.writeFileSync(path.join(stageAppDir, ".mmh-version"), `${JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version}\n`, "utf8");
 applyRuntimeReleaseNotes();
 
@@ -470,6 +494,20 @@ function applyRuntimeMigrations(db) {
   // 漏掉会让升级后的桌面库读写明细时报 "no such column: voucherAmount"。
   addColumnIfMissing(db, "transactions", "voucherAmount", "DECIMAL(18,2)");
   addColumnIfMissing(db, "transactions", "voucherSourceEntryId", "TEXT");
+  // 2026-12-16 券 / 包收入腿（source=voucher）归属从到达账户改为资金流出账户：
+  // 收入报表 / 全部收支按 accountId 归户，券包算作付款账户的收入。以
+  // voucherSourceEntryId 指向的主交易为准，只更新归属不同的行（幂等；本函数每次启动都跑）。
+  // 与 prisma/migrations/20261216_voucher_account_outflow 及
+  // build-fnos-package.cjs 的同名迁移同义。
+  if (tableExists(db, "transactions") && columnExists(db, "transactions", "voucherSourceEntryId")) {
+    db.exec("UPDATE transactions SET accountId = (SELECT m.accountId FROM transactions m WHERE m.id = transactions.voucherSourceEntryId), accountName = (SELECT m.accountName FROM transactions m WHERE m.id = transactions.voucherSourceEntryId) WHERE source = 'voucher' AND voucherSourceEntryId IS NOT NULL AND EXISTS (SELECT 1 FROM transactions m WHERE m.id = transactions.voucherSourceEntryId AND (transactions.accountId IS NOT m.accountId OR transactions.accountName IS NOT m.accountName))");
+  }
+  // 2026-12-16 入账日期（postedAt）落库兜底：未填 postedAt 的历史行回填为交易日期 date
+  // （写库侧已统一保证 postedAt 缺失时按 date 落库；幂等，本函数每次启动都跑）。
+  // 与 prisma/migrations/20261216_backfill_posted_at 及 build-fnos-package.cjs 的同名迁移同义。
+  if (tableExists(db, "transactions") && columnExists(db, "transactions", "postedAt") && columnExists(db, "transactions", "date")) {
+    db.exec("UPDATE transactions SET postedAt = date WHERE postedAt IS NULL AND date IS NOT NULL");
+  }
   // 2026-12-02 合并还款批次 id：同一次还款的几笔转账共用一个 id，明细据此折叠成一行。
   // 与 prisma/migrations/20261202_add_transfer_group_id、build-fnos-package.cjs 的
   // 20261202_add_transfer_group_id 同义（可空）。漏掉这段：升级后的桌面库读写明细会报
@@ -629,6 +667,19 @@ function applyRuntimeMigrations(db) {
     if (tableExists(db, "Category")) {
       db.exec("UPDATE transactions SET categoryId = (SELECT id FROM Category WHERE householdId = transactions.householdId AND name = '基金收益' AND type = 'income' LIMIT 1), categoryName = '基金收益' WHERE source = 'money_fund_income' AND categoryId IS NULL AND EXISTS (SELECT 1 FROM Category WHERE householdId = transactions.householdId AND name = '基金收益' AND type = 'income')");
     }
+  }
+  // 2026-12-11 场内基金：四张 exchange_fund_* 新表由 native-init.sql 的「只建缺失表」
+  // 自动创建，这里补存量库 entry_business_links 上的关联列（关联摘要在全列读取）。
+  // 与 prisma/migrations/20261211_add_exchange_fund 及 build-fnos-package.cjs 同义。
+  if (tableExists(db, "entry_business_links")) {
+    addColumnIfMissing(db, "entry_business_links", "exchangeFundTransactionId", "TEXT");
+    db.exec('CREATE INDEX IF NOT EXISTS "entry_business_links_exchangeFundTransactionId_idx" ON "entry_business_links"("exchangeFundTransactionId")');
+  }
+  // 2026-12-18 信用卡额度变更记录：新表由 native-init.sql 的「只建缺失表」自动创建，
+  // 这里给存量账户回填 1900-01-01 基线（幂等）。与 prisma/migrations/20261218_add_credit_card_credit_limit
+  // 及 build-fnos-package.cjs 的同名迁移同义。
+  if (tableExists(db, "CreditCardCreditLimit") && tableExists(db, "Account")) {
+    db.exec("INSERT OR IGNORE INTO \\\"CreditCardCreditLimit\\\" (\\\"id\\\", \\\"accountId\\\", \\\"effectiveDate\\\", \\\"creditLimit\\\") SELECT 'cccl_' || \\\"id\\\" || '_19000101', \\\"id\\\", '1900-01-01 00:00:00', \\\"creditLimit\\\" FROM \\\"Account\\\" WHERE \\\"kind\\\" = 'bank_credit' AND \\\"creditLimit\\\" IS NOT NULL");
   }
 }
 
@@ -790,22 +841,44 @@ if (skipPackage) {
   process.exit(0);
 }
 
-step("prepare installer icon");
+const desktopVersion = String(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "").trim();
+const releaseShape = detectWinReleaseShape({ root, version: desktopVersion });
+// electron-builder 把项目 package.json 原样写进 app.asar，但 electron-updater
+// 用严格 semver 解析 app.getVersion()（0.2.00 会直接抛 ERR_UPDATER_INVALID_VERSION，
+// 主进程启动即崩溃）。在打包时用 extraMetadata 把 asar 内的 version 规范化成 0.2.0；
+// 安装包/更新清单的版本号与运行时 .mmh-version 仍按项目版本原样（0.2.00 / 0.2.0）。
+const builderAppVersion = electronBuilderVersion(desktopVersion);
+const builderVersionArgs = [`--config.extraMetadata.version=${builderAppVersion}`];
+const needsInstaller = releaseShape.variant === "installer";
+step(
+  "release shape: " +
+    releaseShape.variant +
+    " (" +
+    releaseShape.reason +
+    ")" +
+    (needsInstaller ? " — build installer + payload zip" : " — payload zip only, skip NSIS"),
+);
+
+// 应用图标是 electron-builder --win --dir 打包（resources/icon.png / extraResources）
+// 的必需品，小版本不跑 NSIS 也必须先备好；向导位图只有 NSIS 用得到。
+step("prepare app icon");
 fs.mkdirSync(buildDir, { recursive: true });
 fs.cpSync(path.join(root, "public", "branding", "mmh-logo-pwa-512.png"), path.join(buildDir, "icon.png"));
 
-step("generate NSIS wizard bitmaps");
-// Branded MUI2 artwork (installerHeader / installerSidebar / uninstallerSidebar)
-// regenerated from the current logo on every build, so the wizard never falls
-// back to the stock grey NSIS skin.
-run(process.execPath, [toArgvPath(path.join(root, "scripts", "generate-nsis-bitmaps.cjs")), "--out", toArgvPath(buildDir)], {});
+if (needsInstaller) {
+  step("generate NSIS wizard bitmaps");
+  // Branded MUI2 artwork (installerHeader / installerSidebar / uninstallerSidebar)
+  // regenerated from the current logo on every build, so the wizard never falls
+  // back to the stock grey NSIS skin.
+  run(process.execPath, [toArgvPath(path.join(root, "scripts", "generate-nsis-bitmaps.cjs")), "--out", toArgvPath(buildDir)], {});
+}
 
 // electron-builder strips node_modules from extraResources during pack
 // (dependency dedup). The standalone server needs its own node_modules at
 // runtime, so we pack --dir first, restore node_modules into the unpacked
 // app, then build the NSIS installer from the prepackaged directory.
 step("electron-builder pack (dir, x64)");
-run("npx", ["electron-builder", "--win", "--dir", "--x64"], packageEnv());
+run("npx", ["electron-builder", "--win", "--dir", "--x64", ...builderVersionArgs], packageEnv());
 
 const unpackedDir = path.join(distDir, "win-unpacked");
 const unpackedAppDir = path.join(unpackedDir, "resources", "app");
@@ -850,8 +923,43 @@ fs.writeFileSync(
   "utf8",
 );
 
-step("electron-builder nsis (prepackaged)");
-run("npx", ["electron-builder", "--win", "nsis", "--x64", "--prepackaged", toArgvPath(unpackedDir)], packageEnv());
+if (needsInstaller) {
+  step("electron-builder nsis (prepackaged)");
+  run("npx", ["electron-builder", "--win", "nsis", "--x64", "--prepackaged", toArgvPath(unpackedDir), ...builderVersionArgs], packageEnv());
+
+  // electron-builder 会把 0.2.00 规范化成 0.2.0 生成 exe/blockmap 并写进 latest.yml。
+  // 资产文件名要跟随项目版本号（mmh-win-setup-v0.2.00-x64.exe），latest.yml 的版本号
+  // 则必须保持规范化形式供 electron-updater 按严格 semver 解析 —— 改名文件并只改写
+  // latest.yml 里的文件名引用。
+  const builtExe = installerExeName(builderAppVersion);
+  const expectedExe = installerExeName(desktopVersion);
+  if (builtExe !== expectedExe) {
+    step(`rename installer artifacts (${builtExe} -> ${expectedExe})`);
+    const builtExePath = path.join(distDir, builtExe);
+    const expectedExePath = path.join(distDir, expectedExe);
+    if (!fs.existsSync(builtExePath)) {
+      console.error("electron-builder did not produce " + builtExePath);
+      process.exit(1);
+    }
+    fs.rmSync(expectedExePath, { force: true });
+    fs.renameSync(builtExePath, expectedExePath);
+    const builtBlockmapPath = path.join(distDir, `${builtExe}.blockmap`);
+    const expectedBlockmapPath = path.join(distDir, `${expectedExe}.blockmap`);
+    if (fs.existsSync(builtBlockmapPath)) {
+      fs.rmSync(expectedBlockmapPath, { force: true });
+      fs.renameSync(builtBlockmapPath, expectedBlockmapPath);
+    }
+    const latestYmlPath = path.join(distDir, "latest.yml");
+    if (fs.existsSync(latestYmlPath)) {
+      const latestYml = fs.readFileSync(latestYmlPath, "utf8");
+      if (latestYml.includes(builtExe)) {
+        fs.writeFileSync(latestYmlPath, latestYml.split(builtExe).join(expectedExe), "utf8");
+      }
+    }
+  }
+} else {
+  step("skip NSIS installer (small release: payload zip only)");
+}
 
 // File-level update payload (2026-10-28).
 //
@@ -873,7 +981,7 @@ step("pack file-level update (resources/app zip + manifest)");
     console.error("No packaged resources/app found at " + shippedAppDir + "; cannot build the file-level update.");
     process.exit(1);
   }
-  const zipName = "mmh-app-v" + version + "-x64.zip";
+  const zipName = payloadZipName(version);
   const zipPath = path.join(distDir, zipName);
   fs.rmSync(zipPath, { force: true });
   // Resolve Windows' own tar by absolute path. Git Bash's GNU tar is not a zip
@@ -945,6 +1053,13 @@ step("pack file-level update (resources/app zip + manifest)");
     JSON.stringify(manifest, null, 2) + "\n",
     "utf8",
   );
+  if (!needsInstaller) {
+    // 小版本不发大包：清掉同版本号可能残留的旧 exe / blockmap / latest.yml，
+    // 免得上传脚本或手工操作把它们当成当版产物带出去。
+    for (const name of [installerExeName(version), `${installerExeName(version)}.blockmap`, "latest.yml"]) {
+      fs.rmSync(path.join(distDir, name), { force: true });
+    }
+  }
   console.log(
     "\nFile-level update ready: " +
       zipPath +
@@ -957,15 +1072,22 @@ step("pack file-level update (resources/app zip + manifest)");
   );
 }
 
-const exeFiles = fs.existsSync(distDir)
-  ? fs.readdirSync(distDir).filter((f) => f.toLowerCase().endsWith(".exe"))
-  : [];
-if (exeFiles.length === 0) {
-  console.error("No installer produced under " + distDir);
-  process.exit(1);
-}
-for (const f of exeFiles) {
-  const full = path.join(distDir, f);
-  const sizeMb = (fs.statSync(full).size / 1024 / 1024).toFixed(1);
-  console.log("\nInstaller ready: " + full + " (" + sizeMb + " MB)");
+if (needsInstaller) {
+  const installerPath = path.join(distDir, installerExeName(desktopVersion));
+  if (!fs.existsSync(installerPath)) {
+    console.error("No installer produced at " + installerPath);
+    process.exit(1);
+  }
+  const sizeMb = (fs.statSync(installerPath).size / 1024 / 1024).toFixed(1);
+  console.log("\nInstaller ready: " + installerPath + " (" + sizeMb + " MB)");
+} else {
+  console.log(
+    "\nRelease shape files-only: no NSIS installer built for v" +
+      desktopVersion +
+      " (" +
+      releaseShape.reason +
+      "); publish only " +
+      payloadZipName(desktopVersion) +
+      " + mmh-app-latest.json",
+  );
 }

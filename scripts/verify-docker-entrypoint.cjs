@@ -366,7 +366,11 @@ expect(/npm run check:docker/.test(workflow), "Docker image workflow must run ch
 expect(/tags:\s*\n\s*-\s*"v\*"/.test(workflow), "Docker image workflow must run on v* tag pushes.");
 // Since 2026-10-27 `latest` / the version tag belong to `release: published`
 // only; see the tag-ownership expectation further down for the v0.1.78 reason.
-expect(/type=raw,value=main,enable=\$\{\{\s*github\.event_name == 'push' &&\s*endsWith\(github\.ref,\s*'\/heads\/main'\)\s*\}\}/.test(workflow), "Docker workflow must publish main snapshots without moving latest.");
+expect(
+  (workflow.split("type=raw,value=main,enable=${{ steps.branch.outputs.publish_main == 'true' }}").length - 1) === 2 &&
+    /concurrency:\s*\n\s*group:\s*docker-build-\$\{\{\s*github\.event_name == 'push' && github\.sha \|\| github\.run_id\s*\}\}/.test(workflow),
+  "Docker workflow must publish main snapshots without moving latest, and collapse same-sha push runs via concurrency.",
+);
 
 expect(
   /\/releases\/latest/.test(systemUpdateSource) &&
@@ -557,6 +561,8 @@ expect(
 // 所以允许 dispatch + publish_tag 从 main 重发同名版本。首次发布仍然只有
 // release: published 能写 latest / 版本标签，重发入口自带两条硬约束：
 // publish_tag 必须等于 package.json 的 version、GITHUB_REF 必须是 refs/heads/main。
+const republishVersion =
+  "type=raw,value=${{ steps.package.outputs.version }},enable=${{ github.event_name == 'release' }}";
 const republishLatest =
   "type=raw,value=latest,enable=${{ github.event_name == 'release' || steps.republish.outputs.enabled == 'true' }}";
 expect(
@@ -564,7 +570,8 @@ expect(
     !/type=raw,value=latest,enable=\$\{\{ startsWith\(github\.ref, 'refs\/tags\/v'\) \}\}/.test(workflow) &&
     (workflow.split(republishLatest).length - 1) === 2 &&
     /type=raw,value=\$\{\{ steps\.republish\.outputs\.tag \}\},enable=\$\{\{ steps\.republish\.outputs\.enabled == 'true' \}\}/.test(workflow) &&
-    /type=semver,pattern=\{\{version\}\},enable=\$\{\{ github\.event_name == 'release' \}\}/.test(workflow) &&
+    (workflow.split(republishVersion).length - 1) === 2 &&
+    !/type=semver,pattern=\{\{version\}\}/.test(workflow) &&
     /workflow_dispatch:\s*\n\s*inputs:\s*\n\s*publish_tag:/.test(workflow) &&
     /if \[ "\$TAG" != "\$VERSION" \]/.test(workflow) &&
     /if \[ "\$\{GITHUB_REF\}" != "refs\/heads\/main" \]/.test(workflow),

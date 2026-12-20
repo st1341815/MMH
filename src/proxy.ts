@@ -178,7 +178,10 @@ async function isValidApiKey(key: string): Promise<boolean> {
   return Boolean(await withTimeout(verifyAccessKey(key), LOOKUP_TIMEOUT_MS));
 }
 
-async function getSessionWriteRole(req: NextRequest, verifiedUserId: string): Promise<"readOnly" | "writeable" | "unknown"> {
+async function getSessionWriteRole(
+  req: NextRequest,
+  verifiedUserId: string,
+): Promise<"readOnly" | "writeable" | "unknown" | "unavailable"> {
   // Resolve through the same helper the app uses for pages and server actions
   // (src/lib/server/session-user.ts). Looking the user up by id alone used to
   // deny every write as soon as the cookie's id no longer existed — while GET
@@ -194,7 +197,11 @@ async function getSessionWriteRole(req: NextRequest, verifiedUserId: string): Pr
     { totalTimeoutMs: LOOKUP_TIMEOUT_MS },
   );
 
-  if (!resolution.user) return "unknown";
+  if (!resolution.user) {
+    // 数据库连不上 / 查询超时不是登录失效：返回 unavailable，让调用方提示稍后重试，
+    // 而不是误导用户退出登录（退出登录本身也要查库）。
+    return resolution.reason === "lookup-timeout" ? "unavailable" : "unknown";
+  }
   return resolution.user.role === "viewer" && resolution.user.isSystem !== true ? "readOnly" : "writeable";
 }
 
@@ -404,14 +411,30 @@ export async function proxy(req: NextRequest) {
     };
     if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS" && !isAllowedReadOnlyMutation(req)) {
       const role = await getSessionWriteRole(req, verified.userId);
-      if (role === "unknown") {
+      if (role === "unknown" || role === "unavailable") {
         console.error("[proxy] Write access denied - session user could not be resolved:", {
           pathname,
           method: req.method,
+          reason: role,
           hasUserIdCookie: Boolean(cookieUserId),
           hasUsernameCookie: Boolean(req.cookies.get(USERNAME_COOKIE)?.value),
           hasHouseholdCookie: Boolean(req.cookies.get(HOUSEHOLD_COOKIE)?.value),
         });
+        if (role === "unavailable") {
+          // [FORK] 操作日志同样记录这一条：数据库不可用时的写拦截与登录失效分开记，
+          // 排查时能一眼看出是「库挂了」而不是「会话没了」。
+          logWriteRequest(req, logIdentity, {
+            result: "denied",
+            statusCode: 503,
+            detail: "数据库暂时无法连接，写操作被拦下",
+          });
+          return writeDeniedResponse(
+            req,
+            503,
+            "SESSION_LOOKUP_UNAVAILABLE",
+            "数据库暂时无法连接，未能确认当前账号的写权限，请稍后重试。",
+          );
+        }
         logWriteRequest(req, logIdentity, {
           result: "denied",
           statusCode: 401,

@@ -2,7 +2,14 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const storeChangelog = require("./store-changelog.cjs");
+const {
+  compareVersions,
+  fnosFpkAssetName,
+  isReleaseVersion,
+  parseVersion,
+} = require("./lib/release-version.cjs");
 
 const root = path.resolve(__dirname, "..");
 const failures = [];
@@ -26,36 +33,18 @@ function findMmhApp(payload, key) {
 
 // 2026-11-18 起公开 Release 只发布轻量变体（external-node），见 bump-release-version.cjs。
 // 按版本切换：0.1.86 及更早的清单仍指向 bundled（无后缀），否则复验历史发布会假红。
-const EXTERNAL_NODE_SINCE_PATCH = 87;
-function fnosFpkAssetName(version, assetSuffix) {
-  const patch = Number((/^0\.1\.(\d+)$/.exec(String(version)) || [])[1] ?? -1);
-  const variant = patch >= EXTERNAL_NODE_SINCE_PATCH ? "-external-node" : "";
-  return `mmh-fnos-v${version}-${assetSuffix}${variant}.fpk`;
-}
-
 function fnosVpsX86Url(version) {
   return `http://fnapp.floatingice.win/apps/mmh-${version}.fpk`;
 }
 
 function fnosDownloadUrls(version) {
-  const base = `https://github.com/frankluise5220/MMH/releases/download/v${version}`;
+  // 2026-12-19：arm64 直链改走 Gitee Release 镜像（国内下载更快），与
+  // sync-fndepot-source.cjs / bump-release-version.cjs 保持同一套约定。
+  const base = `https://gitee.com/frankluise5220/MMH/releases/download/v${version}`;
   return {
     x86_64: fnosVpsX86Url(version),
     arm64: `${base}/${fnosFpkAssetName(version, "arm64")}`,
   };
-}
-
-function parseVersion(version) {
-  const match = /^0\.1\.(\d+)$/.exec(String(version || "").trim());
-  if (!match) return null;
-  return Number(match[1]);
-}
-
-function compareVersions(left, right) {
-  const leftPatch = parseVersion(left);
-  const rightPatch = parseVersion(right);
-  if (leftPatch === null || rightPatch === null) return 0;
-  return leftPatch - rightPatch;
 }
 
 function getFndepotRelease(payload, version) {
@@ -73,8 +62,8 @@ const downloadUrls = fnosDownloadUrls(version);
 // 不跑 release 触发的 docker 发布，所以下面所有「渠道资产与下载地址」断言对它是假命题，
 // 硬套只会让人误以为版本号写错了。这里只守住两件真会伤到用户的事：
 // 版本在 package.json 与 package-lock 两处一致，应用内「本版说明」没被清空。
-// 一旦 version 回到纯 `0.1.x`（要打正式包），下面的全套断言照旧生效。
-if (/^0\.1\.\d+-dev\.\d+$/.test(version)) {
+// 一旦 version 回到纯 `X.Y.Z`（要打正式包），下面的全套断言照旧生效。
+if (/^\d+\.\d+\.\d+-dev\.\d+$/.test(version)) {
   const devLock = readJson("package-lock.json");
   expect(devLock.version === version, "package-lock.json top-level version must match package.json.");
   expect(devLock.packages?.[""]?.version === version, "package-lock.json root package version must match package.json.");
@@ -88,7 +77,7 @@ if (/^0\.1\.\d+-dev\.\d+$/.test(version)) {
   process.exit(0);
 }
 
-expect(/^0\.1\.\d+$/.test(version), `package.json version must use 0.1.x format, got ${version || "(empty)"}.`);
+expect(/^\d+\.\d+\.\d+$/.test(version), `package.json version must use x.y.z format, got ${version || "(empty)"}.`);
 expect(releaseNotes.length > 0, "package.json must include non-empty mmhReleaseNotes for release/version display.");
 expect(manifestChangelog.length > 0, "package.json must include non-empty mmhFnosManifestChangelog for fnOS App Center version notes.");
 expect(manifestChangelog.length <= 600, "package.json mmhFnosManifestChangelog must stay short (<= 600 chars); full notes belong in mmhReleaseNotes.");
@@ -139,6 +128,42 @@ if (releaseNotesI18n !== undefined) {
   }
 }
 
+
+// 应用内「历史更新」是构建期内置常量（src/lib/release-notes-history.ts），不是联网拉取。
+// 2026-11-24 之后连续 8 个版本没重跑生成器，exe 里翻历史只看到 0.1.90。
+// 这里挡住两种情况：最新版本没补进列表、最近带说明的 tag 在列表里缺失。
+const historySource = read("src/lib/release-notes-history.ts");
+const historyVersions = [...historySource.matchAll(/"version":\s*"([^"]+)"/g)].map((m) => m[1]);
+const historyRegenHint = "node scripts/gen-release-history.cjs \"$(git tag --list 'v*' | grep -cE '^v[0-9]+\\.[0-9]+\\.[0-9]+$')\"";
+expect(historyVersions.length > 0,
+  `src/lib/release-notes-history.ts must contain RELEASE_HISTORY entries; regenerate with: ${historyRegenHint}`);
+expect(historyVersions[0] === version,
+  `src/lib/release-notes-history.ts must start with current version ${version} (got ${historyVersions[0] || "(none)"}); regenerate with: ${historyRegenHint}`);
+for (let i = 1; i < historyVersions.length; i++) {
+  expect(compareVersions(historyVersions[i - 1], historyVersions[i]) > 0,
+    `src/lib/release-notes-history.ts versions must be newest-first; ${historyVersions[i - 1]} is followed by ${historyVersions[i]}.`);
+}
+// 浅克隆 / 打包环境没有 tag 时跳过覆盖检查，只保留上面两条版本断言。
+try {
+  const tags = execFileSync("git", ["tag", "--list", "v*"],
+    { encoding: "utf8", cwd: root })
+    .trim().split(/\r?\n/).map((line) => line.trim())
+    .filter((tag) => isReleaseVersion(tag))
+    .sort((left, right) => compareVersions(right, left))
+    .slice(0, 20);
+  for (const tag of tags) {
+    const taggedPkg = JSON.parse(execFileSync("git", ["show", `${tag}:package.json`],
+      { encoding: "utf8", cwd: root }));
+    const notes = taggedPkg.mmhReleaseNotesI18n || {};
+    const hasNotes = Object.values(notes).some((v) => typeof v === "string" && v.trim().length > 0);
+    if (!hasNotes) continue;
+    const taggedVersion = String(taggedPkg.version || tag.replace(/^v/, ""));
+    expect(historyVersions.includes(taggedVersion),
+      `src/lib/release-notes-history.ts is missing recent version ${taggedVersion} from tag ${tag}; regenerate with: ${historyRegenHint}`);
+  }
+} catch {
+  // 没有 git 或 tag 不可见：上面的版本号断言仍然生效，不误报。
+}
 
 const lock = readJson("package-lock.json");
 expect(lock.version === version, "package-lock.json top-level version must match package.json.");
@@ -290,21 +315,50 @@ expect(/release:\s*\n\s*types:\s*\[published\]/.test(dockerWorkflow), "Docker wo
 // 「release published」或「显式重发当前版本号」两种来源，但仍然拒绝任何 tag push
 // 形式（第 262 行的断言继续兜住 startsWith(github.ref, 'refs/tags/v')）。
 expect(/type=raw,value=latest,enable=\$\{\{\s*github\.event_name == 'release'(?:\s*\|\|\s*steps\.republish\.outputs\.enabled == 'true')?\s*\}\}/.test(dockerWorkflow), "Docker workflow must publish latest only from the `release: published` build or an explicit republish of the current version, never from a tag push (a draft may be tagged for days before the user confirms it).");
-expect(/type=semver,pattern=\{\{version\}\},enable=\$\{\{\s*github\.event_name == 'release'\s*\}\}/.test(dockerWorkflow), "Docker workflow must publish the package version tag only from the `release: published` build.");
-expect(/type=raw,value=main,enable=\$\{\{\s*github\.event_name == 'push' &&\s*endsWith\(github\.ref,\s*'\/heads\/main'\)\s*\}\}/.test(dockerWorkflow), "Docker workflow must publish main snapshots without moving latest.");
+const rawVersionTag = "type=raw,value=${{ steps.package.outputs.version }},enable=${{ github.event_name == 'release' }}";
+expect(
+  dockerWorkflow.split(rawVersionTag).length - 1 === 2 &&
+    !/type=semver,pattern=\{\{version\}\}/.test(dockerWorkflow),
+  "Docker workflow must publish the package version tag only from the `release: published` build, using package.json version verbatim (semver metadata rejects versions like 0.2.00).",
+);
+expect(
+  (dockerWorkflow.split("type=raw,value=main,enable=${{ steps.branch.outputs.publish_main == 'true' }}").length - 1) === 2 &&
+    /Resolve main snapshot tag/.test(dockerWorkflow) &&
+    /main_sha=.*git ls-remote origin refs\/heads\/main/.test(dockerWorkflow),
+  "Docker workflow must publish main snapshots from the resolved main-snapshot flag (including when a same-sha tag push survives the concurrency merge).",
+);
+expect(
+  /concurrency:\s*\n\s*group:\s*docker-build-\$\{\{\s*github\.event_name == 'push' && github\.sha \|\| github\.run_id\s*\}\}\s*\n\s*cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'push'\s*\}\}/.test(dockerWorkflow),
+  "Docker workflow must collapse same-sha push runs (main + tag) with a concurrency group keyed by sha, while keeping release/republish runs uncancelled.",
+);
 expect(!/type=raw,value=latest,enable=\$\{\{\s*startsWith\(github\.ref, 'refs\/tags\/v'\)/.test(dockerWorkflow), "Docker workflow must not go back to publishing latest on tag pushes.");
 
 for (const file of [".github/workflows/fnos-release.yml", ".github/workflows/fnos-stage.yml"]) {
   const workflow = read(file);
   expect(!/0\.1\.0-fnos/.test(workflow), `${file} must not default to the old 0.1.0-fnos version.`);
   expect(/default:\s*""/.test(workflow), `${file} manual package_version should default to blank so package.json owns the version.`);
+  if (file.endsWith("-stage.yml")) {
+    expect(!/^\s*push:/m.test(workflow), `${file} must be manual-only: its stage artifacts have no consumer, so push-triggered runs only waste runners.`);
+  }
 }
 
 for (const file of [".github/workflows/synology-release.yml", ".github/workflows/synology-stage.yml"]) {
   const workflow = read(file);
   expect(!/0\.1\.0-synology/.test(workflow), `${file} must not default to an old Synology package version.`);
   expect(/default:\s*""/.test(workflow), `${file} manual package_version should default to blank so package.json owns the version.`);
+  if (file.endsWith("-stage.yml")) {
+    expect(!/^\s*push:/m.test(workflow), `${file} must be manual-only: its stage artifacts have no consumer, so push-triggered runs only waste runners.`);
+  }
 }
+
+const upgradeSimWorkflow = read(".github/workflows/docker-upgrade-sim.yml");
+expect(
+  /registry_has_tag/.test(upgradeSimWorkflow) &&
+    /https:\/\/ghcr\.io\/v2\/\$\{repo\}\/manifests\/\$\{tag\}/.test(upgradeSimWorkflow) &&
+    !/0\\\.1\\\.89/.test(upgradeSimWorkflow) &&
+    !/0\\\.1\\\.95/.test(upgradeSimWorkflow),
+  "docker-upgrade-sim.yml must pick the previous base by probing GHCR for an existing manifest instead of a hard-coded tag exclusion list.",
+);
 
 const synologyReleaseWorkflow = read(".github/workflows/synology-release.yml");
 expect(/release-artifacts\/synology\/\*\.spk/.test(synologyReleaseWorkflow), "Synology release workflow must upload SPK assets.");

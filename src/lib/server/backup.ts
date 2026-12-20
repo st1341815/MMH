@@ -24,6 +24,7 @@ import {
   decodeBackupPayloadJson,
   decodeBackupSnapshotBytes,
   encodeBackupPayloadJson,
+  encodeBackupPayloadJsonFromChunks,
   encodeBackupSnapshotBytes,
 } from "@/lib/server/backup-package";
 import { extractStatementLearningKeyword, normalizeStatementKeywordText } from "@/lib/statement/import-normalization";
@@ -364,8 +365,8 @@ const TRANSACTION_EXPORT_LABELS: Record<string, string> = {
   amount: "金额",
   accountId: "账户ID",
   accountName: "账户名称",
-  toAccountId: "对向账户ID",
-  toAccountName: "对向账户名称",
+  toAccountId: "对手账户ID",
+  toAccountName: "对手账户名称",
   categoryId: "分类ID",
   categoryName: "分类",
   note: "备注",
@@ -732,7 +733,8 @@ function isSqliteRuntime() {
 const TRANSACTION_RESTORE_COLUMNS = [
   { name: "id", select: 'x."id"' },
   { name: "date", select: "NULLIF(x.\"date\", '')::timestamptz" },
-  { name: "postedAt", select: "NULLIF(x.\"postedAt\", '')::timestamptz" },
+  // 入账日期没填的报表/旧备份行，恢复时同样替换成交易日期。
+  { name: "postedAt", select: "COALESCE(NULLIF(x.\"postedAt\", '')::timestamptz, NULLIF(x.\"date\", '')::timestamptz)" },
   { name: "type", select: 'x."type"::"TransactionType"' },
   { name: "amount", select: "NULLIF(x.\"amount\", '')::numeric" },
   { name: "accountId", select: 'x."accountId"' },
@@ -1459,6 +1461,7 @@ export async function ensureSqliteRestoreCompatibilitySchema() {
   await ensureSqliteColumn("UserSettings", "sessionDays", "INTEGER NOT NULL DEFAULT 30");
   await ensureSqliteColumn("entry_business_links", "stockTransactionId", "TEXT");
   await ensureSqliteColumn("entry_business_links", "propertyTransactionId", "TEXT");
+  await ensureSqliteColumn("entry_business_links", "exchangeFundTransactionId", "TEXT");
   await prisma.$executeRawUnsafe(
     'CREATE TABLE IF NOT EXISTS "DepositProduct" ("id" TEXT NOT NULL PRIMARY KEY, "name" TEXT NOT NULL, "shortName" TEXT, "currency" TEXT NOT NULL DEFAULT \'CNY\', "annualRate" DECIMAL, "termDays" INTEGER, "note" TEXT, "isActive" BOOLEAN NOT NULL DEFAULT true, "householdId" TEXT NOT NULL, "institutionId" TEXT, "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)',
   );
@@ -1611,6 +1614,34 @@ async function getBackupDecryptionKey(
  * AES-256-GCM encrypted. Without one the payload is plain unless the caller
  * explicitly requests legacy system-key encryption.
  */
+async function encryptCompressedBackupPayload(
+  compressedPayload: Buffer,
+  meta: { exportedAt: HouseholdBackupPayload["exportedAt"]; scope: HouseholdBackupPayload["scope"] },
+  options: BackupPackageEncryptionOptions,
+) {
+  const iv = crypto.randomBytes(12);
+  const { key, metadata } = await getBackupEncryptionKey(options);
+  const cipher = crypto.createCipheriv(ENCRYPTED_BACKUP_ALGORITHM, key, iv);
+  const ciphertext = Buffer.concat([cipher.update(compressedPayload), cipher.final()]);
+
+  return {
+    app: "MMH" as const,
+    packageType: "encrypted-backup" as const,
+    packageVersion: ENCRYPTED_BACKUP_PACKAGE_VERSION,
+    encrypted: true,
+    payloadEncoding: BACKUP_PAYLOAD_ENCODING,
+    exportedAt: meta.exportedAt,
+    scope: meta.scope,
+    encryption: {
+      algorithm: ENCRYPTED_BACKUP_ALGORITHM,
+      ...metadata,
+      iv: iv.toString("base64"),
+      authTag: cipher.getAuthTag().toString("base64"),
+    },
+    ciphertext: ciphertext.toString("base64"),
+  };
+}
+
 export async function encryptBackupPayload(
   payload: HouseholdBackupPayload,
   options: BackupPackageEncryptionOptions = {},
@@ -1621,28 +1652,27 @@ export async function encryptBackupPayload(
       encrypted: false,
     };
   }
-  const iv = crypto.randomBytes(12);
-  const { key, metadata } = await getBackupEncryptionKey(options);
-  const cipher = crypto.createCipheriv(ENCRYPTED_BACKUP_ALGORITHM, key, iv);
   // 先压缩再加密：反过来密文是高熵字节，gzip 只能省掉 base64 的 33%（实测 120MB vs 6MB）。
-  const ciphertext = Buffer.concat([cipher.update(encodeBackupPayloadJson(payload)), cipher.final()]);
-
-  return {
-    app: "MMH" as const,
-    packageType: "encrypted-backup" as const,
-    packageVersion: ENCRYPTED_BACKUP_PACKAGE_VERSION,
-    encrypted: true,
-    payloadEncoding: BACKUP_PAYLOAD_ENCODING,
+  return encryptCompressedBackupPayload(encodeBackupPayloadJson(payload), {
     exportedAt: payload.exportedAt,
     scope: payload.scope,
-    encryption: {
-      algorithm: ENCRYPTED_BACKUP_ALGORITHM,
-      ...metadata,
-      iv: iv.toString("base64"),
-      authTag: cipher.getAuthTag().toString("base64"),
-    },
-    ciphertext: ciphertext.toString("base64"),
-  };
+  }, options);
+}
+
+/**
+ * 流式版本的加密封装：载荷 JSON 分块产出、边压边加密，只有压缩后的密文（MB 级）
+ * 进入内存，不再为整份载荷生成 100MB+ 的 JSON 字符串。产出的信封与 encryptBackupPayload 完全一致。
+ */
+export async function encryptBackupPayloadFromJsonChunks(
+  jsonChunks: AsyncIterable<string>,
+  meta: { exportedAt: HouseholdBackupPayload["exportedAt"]; scope: HouseholdBackupPayload["scope"] },
+  options: BackupPackageEncryptionOptions = {},
+) {
+  if (!normalizeBackupPassphrase(options.passphrase) && !options.useSystemKeyWhenNoPassphrase) {
+    throw new Error("encryptBackupPayloadFromJsonChunks requires a passphrase or system key encryption");
+  }
+  const compressedPayload = await encodeBackupPayloadJsonFromChunks(jsonChunks);
+  return encryptCompressedBackupPayload(compressedPayload, meta, options);
 }
 
 export async function decryptBackupPackage(
@@ -1861,6 +1891,11 @@ export async function buildHouseholdBackupPayload(
      * 但不重复带全局表（行情缓存、命令别名、系统设置……由主组带一次就够）。
      */
     groupOnly?: boolean;
+    /**
+     * 流式导出专用：不把三张按流水量线性增长的大表读进内存，返回空数组，
+     * 由 create*BackupJsonStream 按批读取并直接写出 JSON 分块。
+     */
+    omitStreamedCollections?: boolean;
   } = {},
 ) {
   const backupScope: BackupScope = options.backupScope === "system" ? "system" : "household";
@@ -1893,6 +1928,7 @@ export async function buildHouseholdBackupPayload(
     regularInvestPlans,
     creditCardInstallmentPlans,
     creditCardBillingDays,
+    creditCardCreditLimits,
     loanRateAdjustments,
     loanCategories,
     settlementAgreements,
@@ -1925,6 +1961,9 @@ export async function buildHouseholdBackupPayload(
     stockHoldings,
     stockTransactions,
     stockPriceCache,
+    exchangeFundSecurities,
+    exchangeFundHoldings,
+    exchangeFundTransactions,
     stockFeeRules,
     stockMarketFeeRules,
     propertyAssets,
@@ -1969,6 +2008,10 @@ export async function buildHouseholdBackupPayload(
       where: { Account: { householdId } },
       orderBy: [{ accountId: "asc" }, { effectiveDate: "asc" }],
     }),
+    prisma.creditCardCreditLimit.findMany({
+      where: { Account: { householdId } },
+      orderBy: [{ accountId: "asc" }, { effectiveDate: "asc" }],
+    }),
     prisma.loanRateAdjustment.findMany({ where: { householdId }, orderBy: [{ effectiveDate: "asc" }] }),
     prisma.loanCategory.findMany({
       where: { householdId },
@@ -2004,7 +2047,9 @@ export async function buildHouseholdBackupPayload(
     }),
     prisma.statementRecognitionRule.findMany({ where: { householdId }, orderBy: [{ priority: "desc" }, { hitCount: "desc" }, { updatedAt: "desc" }] }),
     runSerialized(() => prisma.importBatch.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] })),
-    runSerialized(() => prisma.txRecord.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] })),
+    options.omitStreamedCollections
+      ? Promise.resolve([])
+      : runSerialized(() => prisma.txRecord.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] })),
     prisma.emailAccount.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
     prisma.statementMailAutoImport.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
     prisma.preciousMetalType.findMany({ where: { householdId }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }),
@@ -2012,7 +2057,9 @@ export async function buildHouseholdBackupPayload(
     prisma.fxRate.findMany({ where: { householdId }, orderBy: [{ rateDate: "asc" }] }),
     prisma.fxConversion.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
     prisma.insuranceProduct.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
-    prisma.fundTransaction.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
+    options.omitStreamedCollections
+      ? Promise.resolve([])
+      : prisma.fundTransaction.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] }),
     prisma.fundTransactionCashFlow.findMany({
       where: { FundTransaction: { householdId } },
       orderBy: [{ createdAt: "asc" }],
@@ -2045,6 +2092,24 @@ export async function buildHouseholdBackupPayload(
       "stockPriceCache",
       { where: { StockSecurity: { is: { householdId } } }, orderBy: [{ priceDate: "asc" }, { market: "asc" }, { stockCode: "asc" }] },
       { tableNames: ["stock_price_cache", "stock_securities"] },
+    ),
+    optionalPrismaFindMany<Record<string, unknown>>(
+      prisma,
+      "exchangeFundSecurity",
+      { where: { householdId }, orderBy: [{ market: "asc" }, { fundCode: "asc" }] },
+      { tableNames: ["exchange_fund_securities"] },
+    ),
+    optionalPrismaFindMany<Record<string, unknown>>(
+      prisma,
+      "exchangeFundHolding",
+      { where: { householdId }, orderBy: [{ accountId: "asc" }, { market: "asc" }, { fundCode: "asc" }] },
+      { tableNames: ["exchange_fund_holdings"] },
+    ),
+    optionalPrismaFindMany<Record<string, unknown>>(
+      prisma,
+      "exchangeFundTransaction",
+      { where: { householdId }, orderBy: [{ createdAt: "asc" }] },
+      { tableNames: ["exchange_fund_transactions"] },
     ),
     optionalPrismaFindMany<Record<string, unknown>>(
       prisma,
@@ -2090,7 +2155,9 @@ export async function buildHouseholdBackupPayload(
       { where: { householdId }, orderBy: [{ createdAt: "asc" }] },
       { tableNames: ["property_transactions"] },
     ),
-    runSerialized(() => prisma.entryBusinessLink.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] })),
+    options.omitStreamedCollections
+      ? Promise.resolve([])
+      : runSerialized(() => prisma.entryBusinessLink.findMany({ where: { householdId }, orderBy: [{ createdAt: "asc" }] })),
     includeGlobals
       ? prisma.fundNavCache.findMany({ orderBy: [{ fundCode: "asc" }, { navDate: "asc" }] })
       : Promise.resolve([]),
@@ -2250,6 +2317,7 @@ export async function buildHouseholdBackupPayload(
       creditCardCycles,
       creditCardInstallmentPlans,
       creditCardBillingDays,
+      creditCardCreditLimits,
       fundConfirmDays,
       fundFeeRates,
       fundHoldings,
@@ -2287,6 +2355,9 @@ export async function buildHouseholdBackupPayload(
       stockHoldings,
       stockTransactions,
       stockPriceCache,
+      exchangeFundSecurities,
+      exchangeFundHoldings,
+      exchangeFundTransactions,
       stockFeeRules,
       stockMarketFeeRules,
       propertyAssets,
@@ -2339,6 +2410,232 @@ export async function buildSystemBackupPayload(householdId: string, exportedBy: 
 }
 
 /**
+ * 流式备份导出：JSON 直接按块写出，大表（流水、基金交易、业务链接）按主键分批读取。
+ *
+ * 背景（2026-12-16 线上事故）：8 万笔流水时整份载荷对象约 550MB，再 JSON.stringify 出
+ * 186MB 字符串，在 Node 端 768MB old-space 上限下直接 OOM，而失败状态没写回又导致
+ * 重启后每次系统任务都重新尝试备份，容器进入崩溃循环。这里让数据峰值只与「单批行数」
+ * 有关，不再随账簿规模线性增长；产物仍是同一份 JSON / gzip 包格式，恢复端无需改动。
+ */
+const STREAMED_BACKUP_COLLECTION_KEYS = new Set(["transactions", "fundTransactions", "entryBusinessLinks"]);
+const BACKUP_STREAM_BATCH_SIZE = 500;
+const BACKUP_STREAM_CHUNK_CHARS = 64 * 1024;
+
+export type BackupJsonStreamHandle = {
+  exportedAt: Date;
+  scope: HouseholdBackupPayload["scope"];
+  json: AsyncIterable<string>;
+};
+
+async function* bufferBackupJsonChunks(chunks: AsyncIterable<string>): AsyncGenerator<string> {
+  let buffer = "";
+  for await (const chunk of chunks) {
+    if (!chunk) continue;
+    buffer += chunk;
+    if (buffer.length >= BACKUP_STREAM_CHUNK_CHARS) {
+      yield buffer;
+      buffer = "";
+    }
+  }
+  if (buffer) yield buffer;
+}
+
+async function* streamBackupRowsById<T extends { id: string }>(
+  fetchBatch: (cursor: string | undefined) => Promise<T[]>,
+): AsyncGenerator<T> {
+  let cursor: string | undefined;
+  while (true) {
+    const rows = await fetchBatch(cursor);
+    if (rows.length === 0) return;
+    for (const row of rows) yield row;
+    if (rows.length < BACKUP_STREAM_BATCH_SIZE) return;
+    cursor = rows[rows.length - 1].id;
+  }
+}
+
+async function* streamBackupTransactions(householdId: string, stripDisplayNames: boolean) {
+  const rows = streamBackupRowsById((cursor) =>
+    runSerialized(() =>
+      prisma.txRecord.findMany({
+        where: { householdId },
+        orderBy: { id: "asc" },
+        take: BACKUP_STREAM_BATCH_SIZE,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+    ),
+  );
+  for await (const row of rows) {
+    const record = row as unknown as Record<string, unknown>;
+    if (stripDisplayNames) {
+      for (const field of TRANSACTION_BACKUP_DISPLAY_NAME_FIELDS) delete record[field];
+    }
+    yield record;
+  }
+}
+
+async function* streamBackupFundTransactions(householdId: string) {
+  yield* streamBackupRowsById((cursor) =>
+    runSerialized(() =>
+      prisma.fundTransaction.findMany({
+        where: { householdId },
+        orderBy: { id: "asc" },
+        take: BACKUP_STREAM_BATCH_SIZE,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+    ),
+  );
+}
+
+async function* streamBackupEntryBusinessLinks(householdId: string) {
+  yield* streamBackupRowsById((cursor) =>
+    runSerialized(() =>
+      prisma.entryBusinessLink.findMany({
+        where: { householdId },
+        orderBy: { id: "asc" },
+        take: BACKUP_STREAM_BATCH_SIZE,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+    ),
+  );
+}
+
+async function* streamBackupDataEntries(
+  payload: HouseholdBackupPayload,
+  householdId: string,
+  options: { stripTransactionDisplayNames: boolean; counts: Record<string, number> },
+): AsyncGenerator<string> {
+  const data = payload.data as unknown as Record<string, unknown>;
+  let firstKey = true;
+  for (const [key, value] of Object.entries(data)) {
+    if (!firstKey) yield ",";
+    firstKey = false;
+    if (!STREAMED_BACKUP_COLLECTION_KEYS.has(key)) {
+      const serialized = JSON.stringify(value);
+      yield `${JSON.stringify(key)}:${serialized ?? "null"}`;
+      continue;
+    }
+    yield `${JSON.stringify(key)}:[`;
+    let firstRow = true;
+    let rowCount = 0;
+    const emitRow = (row: unknown) => {
+      const text = `${firstRow ? "" : ","}${JSON.stringify(row)}`;
+      firstRow = false;
+      rowCount += 1;
+      return text;
+    };
+    if (key === "transactions") {
+      for await (const row of streamBackupTransactions(householdId, options.stripTransactionDisplayNames)) {
+        yield emitRow(row);
+      }
+      options.counts.transactions = rowCount;
+    } else if (key === "fundTransactions") {
+      for await (const row of streamBackupFundTransactions(householdId)) {
+        yield emitRow(row);
+      }
+      options.counts.businessTransactions =
+        (Number(options.counts.businessTransactions) || 0) + rowCount;
+    } else {
+      for await (const row of streamBackupEntryBusinessLinks(householdId)) {
+        yield emitRow(row);
+      }
+    }
+    yield "]";
+  }
+}
+
+async function* streamHouseholdBackupObjectContent(
+  payload: HouseholdBackupPayload,
+  householdId: string,
+  options: { includeEnvelope: boolean; stripTransactionDisplayNames: boolean },
+): AsyncGenerator<string> {
+  const counts: Record<string, number> = { ...payload.counts };
+  if (options.includeEnvelope) {
+    yield `{"app":${JSON.stringify(payload.app)},"formatVersion":${payload.formatVersion},"exportedAt":${JSON.stringify(payload.exportedAt)},"exportedBy":${JSON.stringify(payload.exportedBy)},"scope":${JSON.stringify(payload.scope)},"data":{`;
+  } else {
+    yield `{"scope":${JSON.stringify(payload.scope)},"data":{`;
+  }
+  yield* streamBackupDataEntries(payload, householdId, {
+    stripTransactionDisplayNames: options.stripTransactionDisplayNames,
+    counts,
+  });
+  // counts 放在 data 之后写出：大表行数在流式读取时累计，不必为了计数整表驻留内存。
+  yield `},"counts":${JSON.stringify(counts)}`;
+}
+
+export async function createHouseholdBackupJsonStream(
+  householdId: string,
+  exportedBy: ExportedBy,
+  options: {
+    backupScope?: BackupScope;
+    plainPackage?: boolean;
+    omitTransactionDisplayNames?: boolean;
+  } = {},
+): Promise<BackupJsonStreamHandle> {
+  const payload = await buildHouseholdBackupPayload(householdId, exportedBy, {
+    backupScope: options.backupScope,
+    omitStreamedCollections: true,
+    omitTransactionDisplayNames: options.omitTransactionDisplayNames,
+  });
+  const stripTransactionDisplayNames = options.omitTransactionDisplayNames !== false;
+  const json = bufferBackupJsonChunks(
+    (async function* () {
+      yield* streamHouseholdBackupObjectContent(payload, householdId, {
+        includeEnvelope: true,
+        stripTransactionDisplayNames,
+      });
+      if (options.plainPackage) yield `,"encrypted":false`;
+      yield "}";
+    })(),
+  );
+  return { exportedAt: payload.exportedAt, scope: payload.scope, json };
+}
+
+export async function createSystemBackupJsonStream(
+  householdId: string,
+  exportedBy: ExportedBy,
+  options: { plainPackage?: boolean; omitTransactionDisplayNames?: boolean } = {},
+): Promise<BackupJsonStreamHandle> {
+  const households = await prisma.household.findMany({ orderBy: [{ createdAt: "asc" }] });
+  const primary = await buildHouseholdBackupPayload(householdId, exportedBy, {
+    backupScope: "system",
+    omitStreamedCollections: true,
+    omitTransactionDisplayNames: options.omitTransactionDisplayNames,
+  });
+  const stripTransactionDisplayNames = options.omitTransactionDisplayNames !== false;
+  const otherHouseholds = households.filter((household) => household.id !== householdId);
+  const json = bufferBackupJsonChunks(
+    (async function* () {
+      yield* streamHouseholdBackupObjectContent(primary, householdId, {
+        includeEnvelope: true,
+        stripTransactionDisplayNames,
+      });
+      yield `,"households":[`;
+      let firstGroup = true;
+      for (const household of otherHouseholds) {
+        if (!firstGroup) yield ",";
+        firstGroup = false;
+        const groupPayload = await buildHouseholdBackupPayload(household.id, exportedBy, {
+          backupScope: "system",
+          ensureBackupPackageKey: false,
+          groupOnly: true,
+          omitStreamedCollections: true,
+          omitTransactionDisplayNames: options.omitTransactionDisplayNames,
+        });
+        yield* streamHouseholdBackupObjectContent(groupPayload, household.id, {
+          includeEnvelope: false,
+          stripTransactionDisplayNames,
+        });
+        yield "}";
+      }
+      yield "]";
+      if (options.plainPackage) yield `,"encrypted":false`;
+      yield "}";
+    })(),
+  );
+  return { exportedAt: primary.exportedAt, scope: primary.scope, json };
+}
+
+/**
  * Excel caps sheet names at 31 characters and rejects `[]:*?/\`. Model names
  * such as `ReimbursementSettlementTransactions` are longer than that, and
  * `book_append_sheet` throws, which used to fail the whole table export with
@@ -2385,6 +2682,7 @@ async function buildHouseholdBackupWorkbook(payload: HouseholdBackupPayload) {
     ["CreditCardCycles", sheetRows(payload.data.creditCardCycles)],
     ["CreditCardInstallmentPlans", sheetRows(payload.data.creditCardInstallmentPlans)],
     ["CreditCardBillingDays", sheetRows(payload.data.creditCardBillingDays)],
+    ["CreditCardCreditLimits", sheetRows(payload.data.creditCardCreditLimits)],
     ["FundConfirmDays", sheetRows(payload.data.fundConfirmDays)],
     ["FundFeeRates", sheetRows(payload.data.fundFeeRates)],
     ["FundHoldings", sheetRows(payload.data.fundHoldings)],
@@ -2419,6 +2717,9 @@ async function buildHouseholdBackupWorkbook(payload: HouseholdBackupPayload) {
     ["StockHoldings", sheetRows(payload.data.stockHoldings)],
     ["StockTransactions", sheetRows(payload.data.stockTransactions)],
     ["StockPriceCache", sheetRows(payload.data.stockPriceCache)],
+    ["ExchangeFundSecurities", sheetRows(payload.data.exchangeFundSecurities)],
+    ["ExchangeFundHoldings", sheetRows(payload.data.exchangeFundHoldings)],
+    ["ExchangeFundTransactions", sheetRows(payload.data.exchangeFundTransactions)],
     ["StockFeeRules", sheetRows(payload.data.stockFeeRules)],
     ["StockMarketFeeRules", sheetRows(payload.data.stockMarketFeeRules)],
     ["PropertyAssets", sheetRows(payload.data.propertyAssets)],
@@ -2489,6 +2790,7 @@ export async function buildHouseholdTableExportWorkbook(payload: HouseholdBackup
     ["CreditCardCycles", sheetRows(payload.data.creditCardCycles)],
     ["CreditCardInstallmentPlans", sheetRows(payload.data.creditCardInstallmentPlans)],
     ["CreditCardBillingDays", sheetRows(payload.data.creditCardBillingDays)],
+    ["CreditCardCreditLimits", sheetRows(payload.data.creditCardCreditLimits)],
     ["FundConfirmDays", sheetRows(payload.data.fundConfirmDays)],
     ["FundFeeRates", sheetRows(payload.data.fundFeeRates)],
     ["FundHoldings", sheetRows(payload.data.fundHoldings)],
@@ -2523,6 +2825,9 @@ export async function buildHouseholdTableExportWorkbook(payload: HouseholdBackup
     ["StockHoldings", sheetRows(payload.data.stockHoldings)],
     ["StockTransactions", sheetRows(payload.data.stockTransactions)],
     ["StockPriceCache", sheetRows(payload.data.stockPriceCache)],
+    ["ExchangeFundSecurities", sheetRows(payload.data.exchangeFundSecurities)],
+    ["ExchangeFundHoldings", sheetRows(payload.data.exchangeFundHoldings)],
+    ["ExchangeFundTransactions", sheetRows(payload.data.exchangeFundTransactions)],
     ["StockFeeRules", sheetRows(payload.data.stockFeeRules)],
     ["StockMarketFeeRules", sheetRows(payload.data.stockMarketFeeRules)],
     ["PropertyAssets", sheetRows(payload.data.propertyAssets)],
@@ -2733,6 +3038,7 @@ export function parseBackupPayload(raw: unknown) {
       creditCardCycles: ensureArray(data.creditCardCycles ?? [], "data.creditCardCycles"),
       creditCardInstallmentPlans: ensureArray(data.creditCardInstallmentPlans ?? [], "data.creditCardInstallmentPlans"),
       creditCardBillingDays: ensureArray(data.creditCardBillingDays ?? [], "data.creditCardBillingDays"),
+      creditCardCreditLimits: ensureArray(data.creditCardCreditLimits ?? [], "data.creditCardCreditLimits"),
       fundConfirmDays: ensureArray(data.fundConfirmDays ?? [], "data.fundConfirmDays"),
       fundFeeRates: ensureArray(data.fundFeeRates ?? [], "data.fundFeeRates"),
       fundHoldings: ensureArray(data.fundHoldings ?? [], "data.fundHoldings"),
@@ -2776,6 +3082,9 @@ export function parseBackupPayload(raw: unknown) {
       stockHoldings: ensureArray(data.stockHoldings ?? [], "data.stockHoldings"),
       stockTransactions: ensureArray(data.stockTransactions ?? [], "data.stockTransactions"),
       stockPriceCache: ensureArray(data.stockPriceCache ?? [], "data.stockPriceCache"),
+      exchangeFundSecurities: ensureArray(data.exchangeFundSecurities ?? [], "data.exchangeFundSecurities"),
+      exchangeFundHoldings: ensureArray(data.exchangeFundHoldings ?? [], "data.exchangeFundHoldings"),
+      exchangeFundTransactions: ensureArray(data.exchangeFundTransactions ?? [], "data.exchangeFundTransactions"),
       stockFeeRules: ensureArray(data.stockFeeRules ?? [], "data.stockFeeRules"),
       stockMarketFeeRules: ensureArray(data.stockMarketFeeRules ?? [], "data.stockMarketFeeRules"),
       propertyAssets: ensureArray(data.propertyAssets ?? [], "data.propertyAssets"),
@@ -2893,6 +3202,17 @@ async function restoreSingleHouseholdBackup(
       )
       .map((item) => String(item.id)),
   );
+  const importedExchangeFundSecurities = new Set(data.exchangeFundSecurities.map((item) => String(item.id)));
+  const importedExchangeFundTransactions = new Set(
+    data.exchangeFundTransactions
+      .filter(
+        (item) =>
+          importedAccounts.has(String(item.fundAccountId)) &&
+          (!item.cashAccountId || importedAccounts.has(String(item.cashAccountId))) &&
+          (!item.securityId || importedExchangeFundSecurities.has(String(item.securityId))),
+      )
+      .map((item) => String(item.id)),
+  );
   const importedPropertyAssets = new Set(
     data.propertyAssets
       .filter((item) => importedAccounts.has(String(item.accountId)))
@@ -2956,6 +3276,11 @@ async function restoreSingleHouseholdBackup(
     data.stockFeeRules.length > 0 ||
     data.stockMarketFeeRules.length > 0 ||
     data.entryBusinessLinks.some((item) => item.stockTransactionId != null);
+  const backupContainsExchangeFundData =
+    data.exchangeFundSecurities.length > 0 ||
+    data.exchangeFundHoldings.length > 0 ||
+    data.exchangeFundTransactions.length > 0 ||
+    data.entryBusinessLinks.some((item) => item.exchangeFundTransactionId != null);
 
   await prisma.$transaction(async (tx) => {
     // 事务内是同步 SQLite 驱动：不显式让出事件循环，这个事务会独占到提交为止。
@@ -3101,6 +3426,34 @@ async function restoreSingleHouseholdBackup(
     ) {
       restoreError("当前系统版本不支持股票数据，请先更新并完成数据库迁移后再恢复。");
     }
+    const exchangeFundTransactionsDeleted = await optionalPrismaDeleteMany(
+      tx,
+      "exchangeFundTransaction",
+      { where: { householdId } },
+      { tableNames: ["exchange_fund_transactions"] },
+    );
+    const exchangeFundHoldingsDeleted = await optionalPrismaDeleteMany(
+      tx,
+      "exchangeFundHolding",
+      { where: { householdId } },
+      { tableNames: ["exchange_fund_holdings"] },
+    );
+    const exchangeFundSecuritiesDeleted = await optionalPrismaDeleteMany(
+      tx,
+      "exchangeFundSecurity",
+      { where: { householdId } },
+      { tableNames: ["exchange_fund_securities"] },
+    );
+    if (
+      backupContainsExchangeFundData &&
+      (
+        !exchangeFundTransactionsDeleted ||
+        !exchangeFundHoldingsDeleted ||
+        !exchangeFundSecuritiesDeleted
+      )
+    ) {
+      restoreError("当前系统版本不支持场内基金数据，请先更新并完成数据库迁移后再恢复。");
+    }
     await yieldRestoreLoop();
     await tx.creditCardInstallmentPlan.deleteMany({ where: { householdId } });
     await tx.loanRateAdjustment.deleteMany({ where: { householdId } });
@@ -3147,6 +3500,7 @@ async function restoreSingleHouseholdBackup(
     // Scoped through Account rather than currentAccountIds, so stale billing-day
     // history is cleared even when the current database has no accounts left.
     await tx.creditCardBillingDay.deleteMany({ where: { Account: { householdId } } });
+    await tx.creditCardCreditLimit.deleteMany({ where: { Account: { householdId } } });
 
     await yieldRestoreLoop();
     await tx.undoOperation.deleteMany({ where: { householdId } });
@@ -3891,6 +4245,23 @@ async function restoreSingleHouseholdBackup(
       });
     }
 
+    if (data.creditCardCreditLimits.length > 0) {
+      await tx.creditCardCreditLimit.createMany({
+        data: data.creditCardCreditLimits
+          .filter((item) => importedAccounts.has(String(item.accountId)))
+          .map((item) => ({
+            id: String(item.id),
+            accountId: String(item.accountId),
+            effectiveDate: new Date(String(item.effectiveDate)),
+            creditLimit: item.creditLimit == null || String(item.creditLimit).trim() === ""
+              ? null
+              : String(item.creditLimit),
+            createdAt: item.createdAt ? new Date(String(item.createdAt)) : new Date(),
+            updatedAt: item.updatedAt ? new Date(String(item.updatedAt)) : new Date(),
+          })),
+      });
+    }
+
     if (data.fundConfirmDays.length > 0) {
       await tx.fundConfirmDays.createMany({
         data: data.fundConfirmDays
@@ -4231,10 +4602,12 @@ async function restoreSingleHouseholdBackup(
             const categoryId = item.categoryId && importedCategories.has(String(item.categoryId))
               ? String(item.categoryId)
               : null;
+            const date = new Date(String(item.date));
+            const postedAtRaw = item.postedAt == null ? "" : String(item.postedAt).trim();
             return {
               id: String(item.id),
-              date: new Date(String(item.date)),
-              postedAt: item.postedAt == null ? null : new Date(String(item.postedAt)),
+              date,
+              postedAt: postedAtRaw ? new Date(postedAtRaw) : date,
               type: String(item.type ?? "expense") as never,
               amount: item.amount == null ? "0" : String(item.amount),
               accountId: String(item.accountId),
@@ -4757,6 +5130,105 @@ async function restoreSingleHouseholdBackup(
         })),
       new Set(["settleDate", "deletedAt"]), "stock_transactions",
     );
+
+    if (data.exchangeFundSecurities.length > 0) {
+      await createManyRecords(
+        tx.exchangeFundSecurity,
+        data.exchangeFundSecurities.map((item) => ({
+          id: String(item.id),
+          householdId,
+          market: String(item.market ?? "CN"),
+          fundCode: String(item.fundCode ?? ""),
+          fundName: String(item.fundName ?? item.fundCode ?? ""),
+          variant: String(item.variant ?? "etf") as never,
+          currency: item.currency == null ? "CNY" : String(item.currency),
+          exchange: item.exchange == null ? null : String(item.exchange),
+          isActive: item.isActive == null ? true : Boolean(item.isActive),
+          createdAt: item.createdAt ? new Date(String(item.createdAt)) : new Date(),
+          updatedAt: item.updatedAt ? new Date(String(item.updatedAt)) : new Date(),
+        })),
+        new Set(),
+        "exchange_fund_securities",
+      );
+    }
+
+    if (data.exchangeFundHoldings.length > 0) {
+      await createManyRecords(
+        tx.exchangeFundHolding,
+        data.exchangeFundHoldings
+          .filter((item) => importedAccounts.has(String(item.accountId)) && importedExchangeFundSecurities.has(String(item.securityId)))
+          .map((item) => ({
+            id: String(item.id),
+            householdId,
+            accountId: String(item.accountId),
+            securityId: String(item.securityId),
+            market: String(item.market ?? "CN"),
+            fundCode: String(item.fundCode ?? ""),
+            fundName: item.fundName == null ? null : String(item.fundName),
+            variant: String(item.variant ?? "etf") as never,
+            quantity: item.quantity == null ? "0" : String(item.quantity),
+            avgCost: item.avgCost == null ? "0" : String(item.avgCost),
+            cost: item.cost == null ? "0" : String(item.cost),
+            latestPrice: item.latestPrice == null ? null : String(item.latestPrice),
+            latestPriceDate: item.latestPriceDate ? new Date(String(item.latestPriceDate)) : null,
+            marketValue: item.marketValue == null ? "0" : String(item.marketValue),
+            historicalProfit: item.historicalProfit == null ? "0" : String(item.historicalProfit),
+            updatedAt: item.updatedAt ? new Date(String(item.updatedAt)) : new Date(),
+          })),
+        new Set(["latestPriceDate"]),
+        "exchange_fund_holdings",
+      );
+    }
+
+    if (data.exchangeFundTransactions.length > 0) {
+      await createManyRecords(
+        tx.exchangeFundTransaction,
+        data.exchangeFundTransactions
+          .filter(
+            (item) =>
+              importedAccounts.has(String(item.fundAccountId)) &&
+              (!item.cashAccountId || importedAccounts.has(String(item.cashAccountId))) &&
+              (!item.securityId || importedExchangeFundSecurities.has(String(item.securityId))),
+          )
+          .map((item) => ({
+            ...item,
+            householdId,
+            fundAccountId: String(item.fundAccountId),
+            cashAccountId:
+              item.cashAccountId && importedAccounts.has(String(item.cashAccountId))
+                ? String(item.cashAccountId)
+                : null,
+            cashEntryId:
+              item.cashEntryId && importedTransactions.has(String(item.cashEntryId))
+                ? String(item.cashEntryId)
+                : null,
+            securityId:
+              item.securityId && importedExchangeFundSecurities.has(String(item.securityId))
+                ? String(item.securityId)
+                : null,
+            market: String(item.market ?? "CN"),
+            fundCode: String(item.fundCode ?? ""),
+            fundName: item.fundName == null ? null : String(item.fundName),
+            variant: String(item.variant ?? "etf") as never,
+            action: String(item.action ?? "buy") as never,
+            source: item.source == null ? "manual" : String(item.source),
+            entryOrigin: item.entryOrigin == null ? "manual" : String(item.entryOrigin),
+            grossAmount: item.grossAmount == null ? "0" : String(item.grossAmount),
+            netAmount: item.netAmount == null ? null : String(item.netAmount),
+            quantity: item.quantity == null ? null : String(item.quantity),
+            price: item.price == null ? null : String(item.price),
+            fee: item.fee == null ? null : String(item.fee),
+            commission: item.commission == null ? null : String(item.commission),
+            stampTax: item.stampTax == null ? null : String(item.stampTax),
+            transferFee: item.transferFee == null ? null : String(item.transferFee),
+            otherFee: item.otherFee == null ? null : String(item.otherFee),
+            realizedProfit: item.realizedProfit == null ? null : String(item.realizedProfit),
+            note: item.note == null ? null : String(item.note),
+          })),
+        new Set(["settleDate", "deletedAt"]),
+        "exchange_fund_transactions",
+      );
+    }
 
     if (propertyTransactionDelegate) {
       await createManyRecords(

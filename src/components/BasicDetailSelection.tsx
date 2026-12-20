@@ -16,6 +16,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ROW_ACTION_BUTTON_BOX_CLASS } from "@/components/AdvancedDataTable";
+import { TABLE_HINT_MAX_SHOWS, useHint } from "@/components/HintLayer";
 import { BatchReplacePopoverButton, type BatchReplaceFieldConfig, type BatchReplaceOption } from "@/components/BatchReplacePopoverButton";
 import { CATEGORY_SMART_SELECT_BEHAVIOR } from "@/components/categorySmartSelect";
 import { useDerivedLayerZIndex } from "@/components/ModalLayer";
@@ -33,7 +34,7 @@ import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { recordRecentAccounts } from "@/lib/client/recentAccounts";
 import { showConfirmDialog } from "@/lib/client/confirm-dialog";
 import { BATCH_ACCOUNT_SELECT_BEHAVIOR, BATCH_TAG_SELECT_BEHAVIOR } from "@/lib/batch-account-options";
-import { batchReplaceEntries, type BatchReplaceField } from "@/lib/client/batchReplaceEntries";
+import { batchReplaceEntries, type BatchReplaceField, type BatchViewAccountSide } from "@/lib/client/batchReplaceEntries";
 import { translate, useI18n } from "@/lib/i18n";
 
 type SelectionContextValue = {
@@ -200,6 +201,8 @@ export function BasicDetailBatchReplaceButton({
   targetLabel,
   contextAccountId,
   contextAccountIds,
+  viewAccountSides,
+  viewAmounts,
   hint,
 }: {
   accountOptions: AccountOption[];
@@ -217,6 +220,10 @@ export function BasicDetailBatchReplaceButton({
   targetLabel?: string;
   contextAccountId?: string | null;
   contextAccountIds?: string[];
+  /** 每行在界面上「账户」列显示的是哪一侧（批量改账户 / 对手账户 / 金额时按它定位展示账户）。 */
+  viewAccountSides?: Record<string, BatchViewAccountSide>;
+  /** 每行在界面上显示的带符号金额（展示账户视角），批量改金额按它定方向。 */
+  viewAmounts?: Record<string, number>;
   /** 表格语境说明（例如往来款表的红绿/负数含义），显示在字段选择之上。 */
   hint?: ReactNode;
 }) {
@@ -360,7 +367,24 @@ export function BasicDetailBatchReplaceButton({
 
   async function applyReplace(field: BatchReplaceField, value: string) {
     const entryIds = Array.from(selectedIds);
-    const result = await batchReplaceEntries({ ids: entryIds, field, value, contextAccountId, contextAccountIds });
+    const sideAwareField = field === "toAccount" || field === "viewAccount" || field === "account" || field === "amount";
+    const scopedViewAccountSides = sideAwareField && viewAccountSides
+      ? Object.fromEntries(
+          entryIds.flatMap((id) => {
+            const side = viewAccountSides[id];
+            return side ? [[id, side] as const] : [];
+          }),
+        )
+      : undefined;
+    const scopedViewAmounts = (field === "amount" || field === "inflow" || field === "outflow") && viewAmounts
+      ? Object.fromEntries(
+          entryIds.flatMap((id) => {
+            const amount = viewAmounts[id];
+            return typeof amount === "number" && Number.isFinite(amount) ? [[id, amount] as const] : [];
+          }),
+        )
+      : undefined;
+    const result = await batchReplaceEntries({ ids: entryIds, field, value, contextAccountId, contextAccountIds, viewAccountSides: scopedViewAccountSides, viewAmounts: scopedViewAmounts });
     if (!result.ok) {
       const message = result.code === "INVALID_AMOUNT"
         ? t("basicDetailSelection.invalidAmountExpression")
@@ -368,7 +392,16 @@ export function BasicDetailBatchReplaceButton({
       throw new Error(message);
     }
     clear();
-    dispatchFinanceDataChanged({ reason: "entry-batch-replace", entryIds });
+    const balanceChanged = result.balanceChanged !== false;
+    dispatchFinanceDataChanged({
+      reason: "entry-batch-replace",
+      entryIds,
+      // 文本类批量修改只影响涉及到的账户；结构变化维持全局刷新（与原行为一致）。
+      accountIds: balanceChanged ? undefined : result.accountIds,
+      balanceAccountIds: result.balanceAccountIds,
+      balanceChanged,
+      editFields: result.editFields,
+    });
     const replaced = t("basicDetailSelection.replacedCount", { count: result.updatedCount ?? 0 });
     // 往来明细里余额校准这类行没有「流出/流入」侧，改不了也不该改，单独说清楚。
     return result.skippedNoFlowSide
@@ -396,6 +429,8 @@ export function BasicDetailBatchDeleteButton({ recordLabel }: { recordLabel?: st
   const selectedCount = selectedIds.size;
   const disabled = selectedCount === 0 || submitting;
   const effectiveRecordLabel = recordLabel ?? t("basicDetail.entriesTitle");
+  const deleteHintLabel = selectedCount === 0 ? t("stockPanel.error.selectRowsFirst") : t("common.delete");
+  const deleteHint = useHint("detail-selection:batch-delete", [{ id: "batch-delete", label: deleteHintLabel }], { maxShows: TABLE_HINT_MAX_SHOWS });
 
   async function applyDelete() {
     if (disabled) return;
@@ -428,16 +463,17 @@ export function BasicDetailBatchDeleteButton({ recordLabel }: { recordLabel?: st
   }
 
   return (
-    <button
-      type="button"
-      onClick={applyDelete}
-      disabled={disabled}
-      className="flex h-6 w-6 items-center justify-center rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
-      title={selectedCount === 0 ? t("stockPanel.error.selectRowsFirst") : t("common.delete")}
-      aria-label={selectedCount === 0 ? t("basicDetailSelection.deleteDisabledAria") : t("common.delete")}
-    >
-      <Trash2 className="h-3.5 w-3.5" />
-    </button>
+    <span className={`inline-flex ${disabled ? "cursor-not-allowed" : ""}`} {...deleteHint}>
+      <button
+        type="button"
+        onClick={applyDelete}
+        disabled={disabled}
+        className={`flex h-6 w-6 items-center justify-center rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 ${disabled ? "pointer-events-none" : ""}`}
+        aria-label={selectedCount === 0 ? t("basicDetailSelection.deleteDisabledAria") : t("common.delete")}
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </span>
   );
 }
 
@@ -454,6 +490,8 @@ export function BasicDetailBatchReconcileButton({ contextAccountId }: { contextA
   const [submitting, setSubmitting] = useState(false);
   const selectedCount = selectedIds.size;
   const disabled = selectedCount === 0 || submitting;
+  const reconcileHintLabel = selectedCount === 0 ? t("reconcile.selectRowsFirst") : t("reconcile.buttonTitle");
+  const reconcileHint = useHint("detail-selection:batch-reconcile", [{ id: "batch-reconcile", label: reconcileHintLabel }], { maxShows: TABLE_HINT_MAX_SHOWS });
 
   async function applyReconcile() {
     if (disabled) return;
@@ -494,16 +532,17 @@ export function BasicDetailBatchReconcileButton({ contextAccountId }: { contextA
   }
 
   return (
-    <button
-      type="button"
-      onClick={applyReconcile}
-      disabled={disabled}
-      className="flex h-6 w-6 items-center justify-center rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
-      title={selectedCount === 0 ? t("reconcile.selectRowsFirst") : t("reconcile.buttonTitle")}
-      aria-label={t("reconcile.button")}
-    >
-      <ShieldCheck className="h-3.5 w-3.5" />
-    </button>
+    <span className={`inline-flex ${disabled ? "cursor-not-allowed" : ""}`} {...reconcileHint}>
+      <button
+        type="button"
+        onClick={applyReconcile}
+        disabled={disabled}
+        className={`flex h-6 w-6 items-center justify-center rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50 ${disabled ? "pointer-events-none" : ""}`}
+        aria-label={t("reconcile.button")}
+      >
+        <ShieldCheck className="h-3.5 w-3.5" />
+      </button>
+    </span>
   );
 }
 
@@ -539,6 +578,9 @@ export function BasicDetailReconcileLockButton({
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
+  // 行内锁标记是纯操作提示：统一走 HintLayer，累计展示两次后不再打扰。
+  const lockTitle = t("reconcile.unlockTitle");
+  const lockHint = useHint("detail-selection:reconcile-unlock", [{ id: "reconcile-unlock", label: lockTitle }], { maxShows: TABLE_HINT_MAX_SHOWS });
   if (!reconciled) return null;
 
   async function unlock() {
@@ -579,14 +621,13 @@ export function BasicDetailReconcileLockButton({
   const lockClassName = variant === "dragHandle"
     ? "flex h-5 w-4 shrink-0 items-center justify-center rounded text-amber-500 transition hover:bg-amber-50 hover:text-amber-600 [&>svg]:h-3.5 [&>svg]:w-3.5 disabled:opacity-50"
     : `${ROW_ACTION_BUTTON_BOX_CLASS} border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100`;
-  const lockTitle = t("reconcile.unlockTitle");
   const lockIcon = <Lock />;
 
   // 整行是可点的 <button>：只当图标用，点它不能顺带打开编辑窗。
   if (!asButton) {
     return (
       <span
-        title={lockTitle}
+        {...lockHint}
         className={lockClassName}
         onClick={(event) => {
           event.stopPropagation();
@@ -608,7 +649,7 @@ export function BasicDetailReconcileLockButton({
       }}
       disabled={busy}
       className={`${lockClassName} disabled:opacity-50`}
-      title={lockTitle}
+      {...lockHint}
       aria-label={lockTitle}
     >
       {lockIcon}
@@ -1032,16 +1073,18 @@ export function EntryConvertMenu({
   }, [cashAccountId, entry, inflow]);
 
   const disabled = disabledProp || reconciled;
+  const convertHintLabel = disabled ? t("detail.convert.reconciledDisabled") : t("detail.convert.buttonTitle");
+  const convertHint = useHint("detail-row:convert-menu", [{ id: "convert", label: convertHintLabel }], { maxShows: TABLE_HINT_MAX_SHOWS });
 
   return (
     <>
+      <span className={`inline-flex ${disabled ? "cursor-not-allowed" : ""}`} {...convertHint}>
       <button
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((value) => !value)}
         disabled={disabled}
-        className="secondary-button h-8 px-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
-        title={disabled ? t("detail.convert.reconciledDisabled") : t("detail.convert.buttonTitle")}
+        className={`secondary-button h-8 px-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40 ${disabled ? "pointer-events-none" : ""}`}
         aria-label={t("detail.convert.button")}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -1050,6 +1093,7 @@ export function EntryConvertMenu({
         <span>{t("detail.convert.button")}</span>
         <ChevronDown className="h-3 w-3 opacity-60" />
       </button>
+      </span>
       {open && typeof document !== "undefined" ? createPortal(
         <div
           ref={panelRef}

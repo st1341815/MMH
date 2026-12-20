@@ -3,12 +3,14 @@
 import { useState } from "react";
 import { Pencil, Trash2 } from "lucide-react";
 import { ROW_ACTION_BUTTON_BOX_CLASS } from "@/components/AdvancedDataTable";
+import { TABLE_HINT_MAX_SHOWS, useHint } from "@/components/HintLayer";
 import { BasicDetailReconcileLockButton } from "@/components/BasicDetailSelection";
 import { deleteEntriesWithLinkedPrompt, getDeleteRefreshAccountIds, getDeleteRefreshEntryIds } from "@/lib/api/entries-delete";
 import { setEntryModalReconciledReadOnly } from "@/lib/client/entryModalLock";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { recordRecentAccounts } from "@/lib/client/recentAccounts";
 import { useI18n } from "@/lib/i18n";
+import type { InsuranceAction } from "@/lib/insurance/transaction";
 
 export type EditPayload = {
   requestId?: string;
@@ -53,7 +55,7 @@ export type EditPayload = {
   metalUnitPrice?: number | null;
   metalFee?: number | null;
   insuranceProductId?: string | null;
-  insuranceAction?: "premium" | "additional_premium" | "refund";
+  insuranceAction?: InsuranceAction;
   insuranceProductName?: string;
   fundSubtype?: string;
   fundUnits?: number;
@@ -64,6 +66,10 @@ export type EditPayload = {
   depositMaturityAction?: string | null;
   depositInterestPayoutFrequency?: string | null;
   depositInterestCalcBasis?: string | null;
+  /** 关联固定资产的支出：编辑窗回填开关、资产账户与资产。 */
+  fixedAssetLinked?: boolean;
+  fixedAssetAccountId?: string;
+  fixedAssetAssetId?: string;
   fundFee?: number;
   fundConfirmDate?: string;
   fundArrivalDate?: string | null;
@@ -78,6 +84,13 @@ export type EditPayload = {
   bondInstrumentKind?: string | null;
   bondTermDays?: number | null;
   bondMaturityDate?: string | null;
+  /** 债券/逆回购存单的买入口径本金（逆回购借出腿现金金额含手续费，编辑用本金）。 */
+  bondPrincipalAmount?: number | null;
+  /** 逆回购编辑落点：回款行指回原存单的借出腿，保存仍改那张存单。 */
+  bondEditEntryId?: string | null;
+  /** 逆回购两侧账户：回款行的收/付账户是现金侧，不能拿行上的账户推股票账户。 */
+  bondStockAccountId?: string | null;
+  bondCashAccountId?: string | null;
   source?: string | null;
   linkedCandidateEntries?: Array<{
     id?: string;
@@ -157,10 +170,10 @@ export function dispatchEntryEdit({
       detail: {
         entryId: editEntryId,
         lotId: edit.bondTransactionId ?? edit.businessTransactionId ?? null,
-        stockAccountId: edit.toAccountId ?? edit.accountId ?? null,
-        cashAccountId: edit.cashAccountId ?? edit.accountId ?? null,
+        stockAccountId: edit.bondStockAccountId ?? edit.toAccountId ?? edit.accountId ?? null,
+        cashAccountId: edit.bondCashAccountId ?? edit.cashAccountId ?? edit.accountId ?? null,
         code: codeMatch?.[1] ?? null,
-        principal: Math.abs(Number(edit.amount) || 0),
+        principal: edit.bondPrincipalAmount ?? Math.abs(Number(edit.amount) || 0),
         tradeDate: edit.date,
         termDays: edit.bondTermDays ?? null,
         maturityDate: edit.bondMaturityDate ?? null,
@@ -226,6 +239,11 @@ export function EntryRowActions({
   const locked = Boolean(edit?.reconciledReadOnly || reconciled);
   // 行内操作按钮：尺寸跟随 ADT 行高档位（20/22/24），始终正方形且不许被压窄。
   const actionButtonClass = `${ROW_ACTION_BUTTON_BOX_CLASS} bg-white disabled:opacity-50`;
+  const editLabel = locked ? t("reconcile.readOnlyNotice") : t("insuranceShell.editButton");
+  const deleteLabel = locked ? t("reconcile.lockedError") : deleting ? t("ledgerSwitch.deleting") : t("depositShell.deleteButton");
+  // 编辑 / 删除是纯操作说明提示：统一走 HintLayer 深色药丸，累计展示两次后不再弹出。
+  const editHint = useHint("row-action:entry-edit", [{ id: "edit", label: editLabel }], { maxShows: TABLE_HINT_MAX_SHOWS });
+  const deleteHint = useHint("row-action:entry-delete", [{ id: "delete", label: deleteLabel }], { maxShows: TABLE_HINT_MAX_SHOWS });
 
   function onEdit() {
     if (onEditRequest) {
@@ -295,8 +313,8 @@ export function EntryRowActions({
           className={`${actionButtonClass} border-slate-200 text-slate-700 hover:bg-slate-50`}
           type="button"
           onClick={onEdit}
-          title={locked ? t("reconcile.readOnlyNotice") : t("insuranceShell.editButton")}
-          aria-label={t("insuranceShell.editButton")}
+          {...editHint}
+          aria-label={editLabel}
         >
           <Pencil />
         </button>
@@ -306,8 +324,8 @@ export function EntryRowActions({
         disabled={deleting || locked}
         type="button"
         onClick={onDelete}
-        title={locked ? t("reconcile.lockedError") : deleting ? t("ledgerSwitch.deleting") : t("depositShell.deleteButton")}
-        aria-label={locked ? t("reconcile.lockedError") : deleting ? t("ledgerSwitch.deleting") : t("depositShell.deleteButton")}
+        {...deleteHint}
+        aria-label={deleteLabel}
       >
         <Trash2 />
       </button>

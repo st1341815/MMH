@@ -17,6 +17,16 @@ const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 const failures = [];
 const buildScript = fs.readFileSync(path.join(root, "scripts", "build-win-desktop.cjs"), "utf8");
+const uploadScript = fs.readFileSync(path.join(root, "scripts", "upload-win-feed.cjs"), "utf8");
+const draftReadyScript = fs.readFileSync(path.join(root, "scripts", "check-draft-ready.cjs"), "utf8");
+const {
+  resolveWinReleaseShape,
+  compareVersions,
+  electronBuilderVersion,
+  filesForRelease,
+  installerExeName,
+  payloadZipName,
+} = require("./lib/win-release-shape.cjs");
 const electronMain = fs.readFileSync(path.join(root, "electron", "main.cjs"), "utf8");
 const installerNsh = fs.readFileSync(path.join(root, "electron", "installer.nsh"), "utf8");
 const electronPreload = fs.readFileSync(path.join(root, "electron", "preload.cjs"), "utf8");
@@ -88,9 +98,32 @@ expect(
   /renameWithRetry\(appDir, backupDir/.test(appUpdater) &&
     /renameWithRetry\(stageDir, appDir/.test(appUpdater) &&
     /async function commitStaged\(/.test(appUpdater) &&
-    /function rollback\(/.test(appUpdater) &&
-    /function recoverOnBoot\(/.test(appUpdater),
+    /async function rollback\(/.test(appUpdater) &&
+    /async function recoverOnBoot\(/.test(appUpdater),
   "The file-level updater must swap resources/app by directory rename (retrying a busy directory) and be able to roll back / recover an interrupted swap.",
+);
+expect(
+  /function isUsablePayload\(/.test(appUpdater) &&
+    /PAYLOAD_REQUIRED_FILES/.test(appUpdater) &&
+    /\.next/.test(appUpdater) &&
+    !/^\s*removeDir\(appDir\);/m.test(appUpdater) &&
+    /BROKEN_PREFIX/.test(appUpdater) &&
+    /renameWithRetry\(appDir, damagedDir/.test(appUpdater),
+  "Rollback/recovery must validate the complete Next build and move a damaged payload aside (never partially delete it).",
+);
+expect(
+  /let runtimeVersion = appUpdater\.readRuntimeVersion/.test(electronMain) &&
+    /await appUpdater\.recoverOnBoot\(/.test(electronMain) &&
+    /runtimeVersion = recovery\.version/.test(electronMain) &&
+    /await stopServerForUpdate\(\);\s*\n\s*\}\s*\n\s*if \(isPackaged && \(await restorePreviousPayload\("startup failed"\)\)\)/.test(electronMain),
+  "Startup failure must stop the timed-out server and wait for its handles before rolling back, and recovery must refresh runtimeVersion.",
+);
+expect(
+  /const appUpdater = fs\.readFileSync|function pruneStagedApp\(dir\)/.test(buildScript) &&
+    /entry\.startsWith\("_tmp_"\)/.test(buildScript) &&
+    /\.next", "dev"/.test(buildScript) &&
+    /pruneStagedApp\(stageAppDir\);\s*\nfs\.writeFileSync\(path\.join\(stageAppDir, "\.mmh-version"\)/.test(buildScript),
+  "Windows staging must prune _tmp_* leftovers and .next/dev so update zips stay free of old build trees.",
 );
 expect(
   /app\.relaunch\(\)/.test(electronMain) &&
@@ -366,8 +399,21 @@ expect(
   'Uninstaller must never move <installDir>\\data with Rename: the target $TEMP is on another volume, MoveFile cannot move a directory across volumes, the rename fails silently and the following RMDir /r $INSTDIR deletes the database. (2026-10-28 incident)',
 );
 expect(
-  /!macro customRemoveFiles/.test(installerNsh) && /StrCmp \$R8 "data" mmhRemoveNext/.test(installerNsh),
+  /!macro customRemoveFiles/.test(installerNsh) && /StrCmp \$R8 "data" mmhPurgeNext/.test(installerNsh),
   "electron-builder's file cleanup must be replaced by customRemoveFiles, which skips the data directory (upgrades and manual uninstalls both use it).",
+);
+// 0.1.99 更新事故：旧卸载器以退出码 2（Abort）结束，electron-builder 的
+// handleUninstallResult 默认弹 "failed to uninstall old application files" 并 Quit。
+// 新版安装器必须接管结果检查：结束残留进程、跳过 data 重试清理旧文件后继续安装。
+expect(
+  /!macro customUnInstallCheck[\s\S]{0,200}?Call mmhCleanupInstallDir/.test(installerNsh) &&
+    /!macro customUnInstallCheckCurrentUser[\s\S]{0,200}?Call mmhCleanupInstallDir/.test(installerNsh),
+  "The installer must override customUnInstallCheck/customUnInstallCheckCurrentUser so a non-zero exit from an old uninstaller cleans up and continues instead of aborting the update.",
+);
+expect(
+  /Function mmhCleanupInstallDir[\s\S]{0,600}?MMH_KILL_INSTDIR_PROCESSES[\s\S]{0,400}?MMH_PURGE_INSTALL_DIR/.test(installerNsh) &&
+    /!macro customRemoveFiles[\s\S]{0,800}?\$\{isUpdated\}[\s\S]{0,200}?Goto mmhRemoveAllDone/.test(installerNsh),
+  "Upgrade cleanup must kill lingering processes, retry deleting everything except data, and never Abort the upgrade on a leftover file.",
 );
 expect(
   /!macro customInstall[\s\S]{0,1200}?MMH-data-safe/.test(installerNsh) &&
@@ -428,6 +474,84 @@ expect(
     buildScript.includes("upgradeSim.simulateUpgrade({"),
   "build-win-desktop.cjs must keep the pre-package upgrade path gate (scripts/lib/win-upgrade-sim.cjs): the whitelist above cannot catch a new column that was never registered.",
 );
+
+expect(
+  buildScript.includes('require("./lib/win-release-shape.cjs")') &&
+    /if \(needsInstaller\)[\s\S]{0,400}?electron-builder", "--win", "nsis"/.test(buildScript) &&
+    /skip NSIS installer \(small release: payload zip only\)/.test(buildScript),
+  "build-win-desktop.cjs must resolve the Windows release shape via lib/win-release-shape.cjs and skip NSIS for small (files-only) releases.",
+);
+expect(
+  uploadScript.includes('require("./lib/win-release-shape.cjs")') &&
+    /const files = filesForRelease\(version, shape\.variant\)/.test(uploadScript) &&
+    /isInstallerShape \? \{ exe: primaryArtifact \}/.test(uploadScript) &&
+    /小版本只发更新源小包/.test(uploadScript),
+  "upload-win-feed.cjs must upload only zip + mmh-app-latest.json for small releases and the five-file installer set for big releases (stamp keyed to the same artifact).",
+);
+expect(
+  draftReadyScript.includes('require("./lib/win-release-shape.cjs")') &&
+    /winShape\.variant === "installer"/.test(draftReadyScript) &&
+    /winShape\.variant === "files"/.test(draftReadyScript),
+  "check-draft-ready.cjs must only require the Windows exe on installer-shape releases, and check zip + manifest for small releases.",
+);
+
+// 2026-12-14 用户裁定（对齐群晖 SPK 的整十规则）：Windows 小版本只发文件级小包，
+// 补丁号 % 10 === 0 或确实必须换壳（MMH_REQUIRES_INSTALLER / electronMin 抬高 /
+// electron 壳文件改动 / 显式覆盖）时才额外发 NSIS 大包；0.1.100 起生效，历史版本
+// （<= 0.1.99）继续按整包校验。
+{
+  const cases = [
+    { label: "0.1.101 small patch -> files", input: { version: "0.1.101", env: {} }, expected: "files" },
+    { label: "0.1.110 patch % 10 == 0 -> installer", input: { version: "0.1.110", env: {} }, expected: "installer" },
+    { label: "0.1.100 first rule version % 10 == 0 -> installer", input: { version: "0.1.100", env: {} }, expected: "installer" },
+    { label: "0.1.99 pre-rule historical -> installer", input: { version: "0.1.99", env: {}, shellChanges: [] }, expected: "installer" },
+    { label: "MMH_REQUIRES_INSTALLER forces installer", input: { version: "0.1.101", env: { MMH_REQUIRES_INSTALLER: "1" } }, expected: "installer" },
+    { label: "shell change forces installer", input: { version: "0.1.101", env: {}, shellChanges: ["electron/main.cjs"], previousTag: "v0.1.100" }, expected: "installer" },
+    { label: "electronMin above shell forces installer", input: { version: "0.1.101", env: { MMH_MIN_ELECTRON: "45.0.0" }, electronSpec: "^44.2.0" }, expected: "installer" },
+    { label: "MMH_WIN_RELEASE_VARIANT=installer override", input: { version: "0.1.101", env: { MMH_WIN_RELEASE_VARIANT: "installer" } }, expected: "installer" },
+    { label: "MMH_WIN_RELEASE_VARIANT=files override", input: { version: "0.1.110", env: { MMH_WIN_RELEASE_VARIANT: "files" } }, expected: "files" },
+  ];
+  for (const item of cases) {
+    const actual = resolveWinReleaseShape(item.input).variant;
+    expect(actual === item.expected, `Windows release shape: ${item.label} (got ${actual})`);
+  }
+  const smallFiles = filesForRelease("0.1.101", "files");
+  const bigFiles = filesForRelease("0.1.110", "installer");
+  expect(
+    smallFiles.length === 2 &&
+      smallFiles[0] === payloadZipName("0.1.101") &&
+      smallFiles[1] === "mmh-app-latest.json",
+    "Small Windows releases must ship exactly mmh-app-v<ver>-x64.zip + mmh-app-latest.json.",
+  );
+  expect(
+    bigFiles.length === 5 &&
+      bigFiles[0] === installerExeName("0.1.110") &&
+      bigFiles.includes("latest.yml") &&
+      bigFiles.includes(payloadZipName("0.1.110")),
+    "Installer-shape Windows releases must ship exe, blockmap, payload zip, latest.yml and mmh-app-latest.json.",
+  );
+
+  // 0.2.00 这类补丁号带前导零的版本：electron-builder 的 latest.yml 写成规范化 0.2.0，
+  // electron-updater 只认严格 semver；资产文件名保持 mmh-win-setup-v0.2.00-x64.exe，
+  // 构建后改名并改写 latest.yml 里的文件名引用，上传与 draft 自检按版本数值比较。
+  expect(
+    electronBuilderVersion("0.2.00") === "0.2.0" &&
+      electronBuilderVersion("0.2.10") === "0.2.10" &&
+      compareVersions("0.2.0", "0.2.00") === 0 &&
+      compareVersions("0.2.0", "0.2.01") < 0,
+    "Version normalization/compare must treat 0.2.00 === 0.2.0 and keep artifact names on the raw version.",
+  );
+  expect(
+    buildScript.includes("electronBuilderVersion(desktopVersion)") &&
+      buildScript.includes("--config.extraMetadata.version=") &&
+      /electron-builder", "--win", "--dir", "--x64", \.\.\.builderVersionArgs/.test(buildScript) &&
+      buildScript.includes("split(builtExe).join(expectedExe)") &&
+      uploadScript.includes("compareVersions(seen, version)") &&
+      uploadScript.includes("compareVersions(onlineVersion, version)") &&
+      draftReadyScript.includes("compareVersions(seen, version)"),
+    "Windows build/upload/draft checks must bridge electron-builder's normalized latest.yml version to the raw release version, and write a strict-semver app version into app.asar for electron-updater.",
+  );
+}
 
 if (failures.length > 0) {
   console.error("Windows desktop verification failed:");

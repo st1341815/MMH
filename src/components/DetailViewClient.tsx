@@ -10,8 +10,9 @@ import { formatCurrencyMoney } from "@/lib/format";
 import { getColorSchemeFromCookie, pnlColor } from "@/lib/client/colors";
 import { getInsuranceDetailCategoryName, getInsuranceDetailNote } from "@/lib/insurance/detail-display";
 import { dispatchEntryEdit, EntryRowActions, type EditPayload } from "./EntryRowActions";
-import { AdvancedDataTable, AdvancedDataTableSelectionBadge, ROW_ACTION_BUTTON_BOX_CLASS, type AdvancedDataTableColumn, type AdvancedDataTableDropPosition } from "./AdvancedDataTable";
+import { AdvancedDataTable, AdvancedDataTableSelectionBadge, ROW_ACTION_BUTTON_BOX_CLASS, TRANSACTION_DATE_DESC_SORT, type AdvancedDataTableColumn, type AdvancedDataTableDropPosition, type AdvancedDataTableSortState } from "./AdvancedDataTable";
 import { BusinessLinkActionButton } from "./BusinessLinkActionButton";
+import { TABLE_HINT_MAX_SHOWS, useHint } from "./HintLayer";
 import { EntryAttachmentWindow } from "./EntryAttachmentWindow";
 import { BasicDetailBatchDeleteButton,
   BasicDetailBatchReconcileButton,
@@ -23,7 +24,7 @@ import { BasicDetailBatchDeleteButton,
   usePruneBasicDetailSelection,
 } from "./BasicDetailSelection";
 import { useIsMobileDevice } from "./DeviceKindProvider";
-import type { BatchReplaceField } from "@/lib/client/batchReplaceEntries";
+import type { BatchReplaceField, BatchViewAccountSide } from "@/lib/client/batchReplaceEntries";
 import { useI18n } from "@/lib/i18n";
 import { BALANCE_INITIALIZATION_SOURCE, BALANCE_RECONCILE_SOURCE, effectiveAmountForAccount, getBalanceReconcileTarget, isReconciledEntry } from "@/lib/balance-reconcile";
 import { compareDetailEntriesAsc, compareDetailEntriesDesc, getDetailEntryDisplayDate, getDetailEntryTradeDate } from "@/lib/detail-entry-order";
@@ -191,13 +192,48 @@ export type DetailEntry = {
   businessTransactionId?: string | null;
   /** 债券侧存单 id（单条详情才返回；逆回购编辑据此找存单）。 */
   bondTransactionId?: string | null;
+  /**
+   * 逆回购编辑真正要改的那条现金分录：借出腿 = 自己，回款腿 = 原存单的借出腿。
+   * 回款行不能拿自己的 id 去回填/保存（条款取不到，存单也找不到）。
+   */
+  bondEditEntryId?: string | null;
+  /** 逆回购两侧账户（存单上落的值）：回款行不能按行上的收/付账户推股票账户。 */
+  bondStockAccountId?: string | null;
+  bondCashAccountId?: string | null;
+  /** 存单借出腿的用户备注（回款行的备注带「到期自动回款」，不能拿来回填存单）。 */
+  bondUserNote?: string | null;
   /** 债券侧品种：`repo` 表示逆回购借出行。 */
   bondInstrumentKind?: string | null;
   /** 逆回购存单已回款（编辑时锁金额与日期）。 */
   bondRedeemed?: boolean;
   bondTermDays?: number | null;
   bondMaturityDate?: string | null;
+  /** 债券/逆回购存单的买入口径本金（逆回购借出腿的现金金额含手续费，编辑要用本金）。 */
+  bondPrincipalAmount?: number | null;
+  /** 债券子行所属存单 id（买入行本身为 null）。 */
+  sourceBondTransactionId?: string | null;
   stockTransactionId?: string | null;
+  exchangeFundTransactionId?: string | null;
+  exchangeFundTransaction?: {
+    id: string;
+    fundAccountId: string;
+    cashAccountId?: string | null;
+    cashEntryId?: string | null;
+    securityId?: string | null;
+    market?: string | null;
+    fundCode: string;
+    fundName?: string | null;
+    variant?: string | null;
+    action: string;
+    tradeDate: string;
+    settleDate?: string | null;
+    grossAmount?: number | null;
+    netAmount?: number | null;
+    quantity?: number | null;
+    price?: number | null;
+    fee?: number | null;
+    note?: string | null;
+  } | null;
   stockTransaction?: {
     id: string;
     stockAccountId: string;
@@ -306,8 +342,15 @@ export type DetailEntry = {
   depositAnnualRate?: number | null;
   depositInterest?: number | null;
   depositSourceEntryId?: string | null;
+  /** 存单到期处理方式（redeem / renew_principal / renew_principal_interest）。 */
+  depositMaturityAction?: string | null;
+  /** 存单付息频率。 */
+  depositInterestPayoutFrequency?: string | null;
   /** 存单计息方式（daily / monthly），编辑存单时回填「按日计息 / 按月付息」。 */
   depositInterestCalcBasis?: string | null;
+  /** 关联固定资产：支出行在 property_transactions 里挂的资产与资产账户。 */
+  propertyAssetId?: string | null;
+  propertyAssetAccountId?: string | null;
   fundFee: number | null;
   fundConfirmDate: string | null;
   fundArrivalDate: string | null;
@@ -380,6 +423,67 @@ function cssEscape(value: string) {
   return escape ? escape(value) : value.replace(/["\\]/g, "\\$&");
 }
 
+function EntryTagRemoveButton({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const hint = useHint("detail-row:tag-remove", [{ id: "tag-remove", label }], { maxShows: TABLE_HINT_MAX_SHOWS });
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      {...hint}
+      onPointerDown={(event) => {
+        hint.onPointerDown();
+        event.stopPropagation();
+      }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onClick={onClick}
+      className="inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-full hover:bg-black/10"
+    >
+      <SpriteIcon name="x" className="h-2.5 w-2.5" />
+    </button>
+  );
+}
+
+function RepayGroupToggleButton({
+  expanded,
+  label,
+  onClick,
+}: {
+  expanded: boolean;
+  label: string;
+  onClick: () => void;
+}) {
+  const hint = useHint("detail-row:repay-group-toggle", [{ id: "repay-group-toggle", label }], { maxShows: TABLE_HINT_MAX_SHOWS });
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-expanded={expanded}
+      {...hint}
+      onPointerDown={(event) => {
+        hint.onPointerDown();
+        event.stopPropagation();
+      }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick();
+      }}
+      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+    >
+      {expanded ? "▾" : "▸"}
+    </button>
+  );
+}
+
 function EntryAttachmentIndicator({
   entry,
   onClick,
@@ -390,8 +494,13 @@ function EntryAttachmentIndicator({
   asButton?: boolean;
 }) {
   const attachments = entry.attachments ?? [];
-  if (attachments.length === 0) return null;
   const names = attachments.map((item) => item.name).join("、");
+  // 附件文件名属于内容信息，不受「只提示前几次」的次数上限约束。
+  const hint = useHint(
+    "detail-row:attachments",
+    names ? [{ id: "attachments", label: names, wrap: true }] : [],
+  );
+  if (attachments.length === 0) return null;
   const content = <Paperclip />;
   const handleClick = (event: MouseEvent) => {
     event.stopPropagation();
@@ -405,13 +514,13 @@ function EntryAttachmentIndicator({
   // button there (invalid HTML and a React hydration error). Render a span instead.
   if (!asButton) {
     return (
-      <span title={names} onClick={handleClick} className={className}>
+      <span {...hint} onClick={handleClick} className={className}>
         {content}
       </span>
     );
   }
   return (
-    <button type="button" title={names} onClick={handleClick} className={className}>
+    <button type="button" {...hint} onClick={handleClick} className={className}>
       {content}
     </button>
   );
@@ -463,13 +572,22 @@ function buildBasicEntryEditPayload(entry: DetailEntry, currentAccountId?: strin
       name: item.Tag?.name ?? "",
       color: item.Tag?.color ?? null,
     })) ?? [],
+    // 存款利息/取出腿的存单绑定：不带进编辑窗，保存时会把 depositSourceEntryId 置空
+    // （2026-10-01 存款视图同款报障），资金明细入口必须与存款账户视图一致。
+    depositSourceEntryId: entry.depositSourceEntryId ?? null,
+    // 关联固定资产的支出：编辑窗据此回填「关联固定资产」开关、资产账户与资产。
+    fixedAssetLinked: entry.type === "expense"
+      && Boolean(entry.propertyAssetId)
+      && Boolean(entry.propertyAssetAccountId),
+    fixedAssetAccountId: entry.type === "expense" ? (entry.propertyAssetAccountId ?? "") : "",
+    fixedAssetAssetId: entry.type === "expense" ? (entry.propertyAssetId ?? "") : "",
   };
 }
 
 
 type DetailAccountOption = {
   id: string;
-  /** 账户原始名；URL 上的 tableFilters 可能用它，反查服务端 related id 时要能命中。 */
+  /** 账户原始名；表头筛选的展示值可能是它，反查服务端 related id 时要能命中。 */
   name?: string | null;
   label: string;
   /** 下拉行右侧的补充说明（账户种类/所有人），与表单下拉同源。 */
@@ -822,6 +940,7 @@ export function DetailViewClient({
   reorderAccountIds,
   billFlowAccountIds,
   sortable = true,
+  defaultSort = TRANSACTION_DATE_DESC_SORT,
   onDisplayRowsChange,
   onRowsFitChange,
   onPageStep,
@@ -890,6 +1009,8 @@ export function DetailViewClient({
    */
   billFlowAccountIds?: string[];
   sortable?: boolean;
+  /** 数据默认口径（不显示排序标识）；信用卡交易明细默认按日期倒序。 */
+  defaultSort?: AdvancedDataTableSortState | null;
   onDisplayRowsChange?: (rows: DetailEntry[]) => void;
   onRowsFitChange?: (rows: number) => void;
   /** 键盘 PageUp / PageDown 的翻页入口（页码由 BasicDetailPanel 的 pager 持有）。 */
@@ -923,13 +1044,15 @@ export function DetailViewClient({
   initialFilters?: Partial<Record<string, string[]>>;
   /**
    * 表头列筛选的初值（**展示值口径**，与漏斗里显示的选项同一套文本）。
-   * 分页模式下它由 URL 恢复，再由 `onTableFiltersChange` 翻译成服务端口径。
+   * 分页模式下由调用方从服务端保存的 `DetailFilterState` 传下来，再由
+   * `onTableFiltersChange` 翻译成服务端口径。
    */
   initialTableFilters?: Partial<Record<string, string[]>>;
   /**
    * 表头列筛选变化，两份口径一起抛：
-   *  - `display` 写进 URL 用来恢复漏斗的勾选态（用户看到的文本）；
-   *  - `server` 写进 URL 给表格查询用（account → accountId、category → categoryId…）。
+   *  - `display` 用来恢复漏斗的勾选态（用户看到的文本）；
+   *  - `server` 给表格查询用（account → accountId、category → categoryId…）。
+   *  两份都由调用方保存并落库（`DetailFilterState`），不写 URL。
    *  导出不继承这两份口径，它有自己的日期区间。
    */
   onTableFiltersChange?: (filters: {
@@ -1229,6 +1352,31 @@ export function DetailViewClient({
   const [refreshedEntries, setRefreshedEntries] = useState<{ accountId: string; entries: DetailEntry[] } | null>(null);
   const [linkingIds, setLinkingIds] = useState<Set<string>>(new Set());
   const entries = refreshedEntries?.accountId === accountId ? refreshedEntries.entries : initialEntries;
+  /**
+   * 每行界面上「账户」列显示的是 accountId 还是 toAccountId。
+   * 批量改对向账户时随请求带过去，服务端按用户看到的账户侧保留本方、改另一侧
+   * （全部交易等视图两侧都在 contextAccountIds 里，只看上下文会认错本方）。
+   */
+  const batchViewAccountSides = useMemo(() => {
+    const sides: Record<string, BatchViewAccountSide> = {};
+    for (const entry of entries) {
+      if (!entry.toAccountId || entry.toAccountId === entry.accountId) {
+        sides[entry.id] = "account";
+        continue;
+      }
+      const target = accountColumnTarget(entry);
+      sides[entry.id] = target.id === entry.toAccountId ? "toAccount" : "account";
+    }
+    return sides;
+  }, [accountColumnTarget, entries]);
+  /** 每行界面金额列显示的带符号金额（展示账户视角），批量改金额按它定方向。 */
+  const batchViewAmounts = useMemo(() => {
+    const amounts: Record<string, number> = {};
+    for (const entry of entries) {
+      amounts[entry.id] = detailFlowAmountOf(entry);
+    }
+    return amounts;
+  }, [detailFlowAmountOf, entries]);
   const hideBalanceReconcile = isAllCashDetailScope(accountId);
   const visibleEntries = useMemo(() => {
     let rows = entries;
@@ -1250,6 +1398,11 @@ export function DetailViewClient({
    * 同一个 `transferGroupId` 的多笔转账（同一次还款用了多个资金账户）只留一行汇总：
    * 金额取合计、`readOnly`（没有对应 TxRecord，不能编辑 / 拖拽 / 勾选 / 对账），
    * `groupEntryCount` 是笔数；展开后才把每一条真实的转账记录按原顺序插回来。
+   *
+   * 只在「被还款账户」的明细里（信用卡账单明细）折叠。「全部收支记录」里每一行都是
+   * 某个资金账户自己的流出腿，同组几笔的账户各不相同，折成一行会把
+   * 「A→B 200 + C→B 200」显示成「A→B 400」——两边账户都记的是 A 出到 B，
+   * 这笔钱实际从哪出就显示在哪一行，不折叠。
    *
    * 本地筛选（「全部」模式）下不折叠：表头漏斗按单行匹配，汇总行只带第一条腿的
    * 账户 / 备注，勾一个只命中其他腿的值时整组会凭空消失。分页模式的行已经是服务端
@@ -1286,7 +1439,8 @@ export function DetailViewClient({
     }
     return { legsByGroupId, groupIdByEntryId };
   }, [visibleEntries]);
-  const foldRepayGroups = remoteTableFilters || !headerFiltersActive;
+  const foldRepayGroups = !isAllCashDetailScope(accountId)
+    && (remoteTableFilters || !headerFiltersActive);
   const { displayEntries, repayGroupLegsById } = useMemo(() => {
     const legsById = new Map<string, DetailEntry[]>();
     if (!foldRepayGroups || repayGrouping.legsByGroupId.size === 0) {
@@ -1417,18 +1571,16 @@ export function DetailViewClient({
     entry: DetailEntry,
     targetAccountId: string | null | undefined,
     label: string | null | undefined,
-    title: string | null | undefined,
     className: string,
   ) => {
     const text = label || "";
     if (!enableAccountNavigation || !targetAccountId) {
-      return <span className={className} title={title ?? ""}>{text || <span className="text-slate-300">-</span>}</span>;
+      return <span className={className}>{text || <span className="text-slate-300">-</span>}</span>;
     }
     return (
       <span
         data-row-double-click-ignore
         className={`${className} cursor-zoom-in decoration-dotted underline-offset-4 hover:underline`}
-        title={t("detailView.navigateAccountTitle", { name: title || text })}
         onClick={(event) => event.stopPropagation()}
         onDoubleClick={(event) => {
           event.preventDefault();
@@ -1517,6 +1669,35 @@ export function DetailViewClient({
         },
       };
     }
+    // 场内基金：资金腿的「编辑」必须回到场内基金窗口。投资窗不认 ETF/LOF
+    // 的竞价成交口径（数量 × 价格、无申购确认日），强行打开会把它当开放式基金赎回。
+    const linkedExchangeFundTransaction = e.exchangeFundTransaction ?? null;
+    if (linkedExchangeFundTransaction || e.exchangeFundTransactionId) {
+      if (!linkedExchangeFundTransaction) return {};
+      return {
+        customEditEvent: {
+          name: "mmh:exchange-fund:edit",
+          detail: {
+            id: linkedExchangeFundTransaction.id,
+            fundAccountId: linkedExchangeFundTransaction.fundAccountId,
+            action: linkedExchangeFundTransaction.action || "buy",
+            tradeDate: linkedExchangeFundTransaction.tradeDate || dateStr,
+            settleDate: linkedExchangeFundTransaction.settleDate ?? null,
+            fundCode: linkedExchangeFundTransaction.fundCode || "",
+            fundName: linkedExchangeFundTransaction.fundName ?? null,
+            variant: linkedExchangeFundTransaction.variant ?? null,
+            securityId: linkedExchangeFundTransaction.securityId ?? null,
+            cashAccountId: linkedExchangeFundTransaction.cashAccountId ?? e.cashAccountId ?? e.accountId ?? null,
+            quantity: linkedExchangeFundTransaction.quantity ?? null,
+            price: linkedExchangeFundTransaction.price ?? null,
+            grossAmount: linkedExchangeFundTransaction.grossAmount ?? null,
+            netAmount: linkedExchangeFundTransaction.netAmount ?? null,
+            fee: linkedExchangeFundTransaction.fee ?? null,
+            note: linkedExchangeFundTransaction.note ?? e.businessNote ?? e.note ?? null,
+          },
+        },
+      };
+    }
     // 钱包绑货基的每日收益结转是「收入」，不是基金赎回：走普通收支编辑窗。
     // 否则基金窗会把它当成赎回、还要求选一个轻量模型里根本不存在的货币基金账户
     // （2026-11-20 用户报障）。迁移前的老行还是 investment，也一并按收入编辑。
@@ -1528,16 +1709,23 @@ export function DetailViewClient({
     const isRedeemEditEntry =
       e.fundSubtype === "redeem" ||
       e.fundSubtype === "switch_out" ||
+      e.fundSubtype === "dividend_cash" ||
       isRegularInvestRefundEntry(e) ||
       (e.type === "investment" &&
         !e.fundSubtype &&
         Boolean(e.toAccountId) &&
         entryFundProductType != null &&
         (e.accountId ? accountProductTypeById.get(e.accountId) ?? null : null) === entryFundProductType);
-    const targetInvestmentEditEntryId =
+    // 逆回购回款腿：编辑落到原存单的借出腿（bondEditEntryId），否则回填取不到条款、
+    // 保存也找不到存单。
+    const repoEditEntryId = e.bondInstrumentKind === "repo" ? e.bondEditEntryId ?? null : null;
+    // 回款行回填存单备注要用借出腿的用户备注，不能把「到期自动回款」写进存单。
+    const repoEditNote = e.bondInstrumentKind === "repo" ? e.bondUserNote ?? null : null;
+    const targetInvestmentEditEntryId = repoEditEntryId ?? (
       isRegularInvestRefundEntry(e) && e.fundSourceEntryId
         ? e.fundSourceEntryId
-        : e.id;
+        : e.id
+    );
     const investmentEditPayload =
       e.type !== "investment" || !allowInvestmentEdit
         ? undefined
@@ -1551,26 +1739,49 @@ export function DetailViewClient({
             type: e.type,
             amount: editAmount,
             // 回填基金侧自己的备注（用户备注或「资金来源 X」）；资金侧备注是「基金买入 代码 名称」，不能拿来当基金备注。
-            note: entryFundProductType === "wealth" ? e.businessNote ?? "" : e.businessNote ?? e.note ?? "",
+            note: repoEditNote ?? (entryFundProductType === "wealth" ? e.businessNote ?? "" : e.businessNote ?? e.note ?? ""),
             fundCode: e.fundCode ?? undefined,
             fundName: e.fundName ?? undefined,
             wealthProductId: e.wealthProductId ?? null,
             depositProductId: e.depositProductId ?? null,
             insuranceProductId: e.insuranceProductId ?? null,
-            insuranceAction: e.insuranceAction === "premium" || e.insuranceAction === "additional_premium" || e.insuranceAction === "refund" ? e.insuranceAction : undefined,
+            insuranceAction:
+              e.insuranceAction === "premium" ||
+              e.insuranceAction === "renewal" ||
+              e.insuranceAction === "additional_premium" ||
+              e.insuranceAction === "refund" ||
+              e.insuranceAction === "dividend" ||
+              e.insuranceAction === "maturity"
+                ? e.insuranceAction
+                : undefined,
             insuranceProductName: e.insuranceProductName ?? undefined,
             fundUnits: e.fundUnits != null ? toNumber(e.fundUnits) : undefined,
             fundNav: e.fundNav != null ? toNumber(e.fundNav) : undefined,
             depositAnnualRate: e.depositAnnualRate != null ? toNumber(e.depositAnnualRate) : undefined,
             depositInterest: e.depositInterest != null ? toNumber(e.depositInterest) : undefined,
             depositSourceEntryId: e.depositSourceEntryId ?? null,
+            depositMaturityAction: e.depositMaturityAction ?? null,
+            depositInterestPayoutFrequency: e.depositInterestPayoutFrequency ?? null,
+            depositInterestCalcBasis: e.depositInterestCalcBasis ?? null,
             fundFee: e.fundFee != null ? toNumber(e.fundFee) : undefined,
             fundProductType: entryFundProductType ?? undefined,
             // 逆回购借出行的存单标识：编辑时分流到逆回购窗口并回填条款。
             bondInstrumentKind: e.bondInstrumentKind ?? null,
+            // 存单 id：逆回购窗按它去 `/repo/overview` 取条款（年化/期限/手续费），
+            // 缺了就只能拿到明细行上的金额与日期，保存时会把年化写成空。
+            bondTransactionId: e.bondTransactionId ?? null,
+            bondEditEntryId: repoEditEntryId,
+            bondStockAccountId: e.bondStockAccountId ?? null,
+            bondCashAccountId: e.bondCashAccountId ?? null,
             bondRedeemed: Boolean(e.bondRedeemed),
             bondTermDays: e.bondTermDays != null ? toNumber(e.bondTermDays) : null,
             bondMaturityDate: e.bondMaturityDate ?? null,
+            // 债券存单本金：逆回购借出腿金额是「本金 + 手续费」，overview 未命中时
+            // 逆回购窗按它回填本金，不能拿含手续费的现金金额当本金。
+            bondPrincipalAmount: e.bondPrincipalAmount != null ? toNumber(e.bondPrincipalAmount) : null,
+            // 债券子行所属存单：BondFormModal 据此预选存单，缺了会退回按产品名匹配，
+            // 同名多张存单时可能回填到别的批次。
+            sourceBondTransactionId: e.sourceBondTransactionId ?? null,
             metalTypeId: e.metalTypeId ?? null,
             metalTypeName: e.metalTypeName ?? null,
             metalUnitId: e.metalUnitId ?? null,
@@ -1580,9 +1791,13 @@ export function DetailViewClient({
             metalFee: e.metalFee ?? null,
             fundSubtype: e.fundSubtype ?? (isRedeemEditEntry ? "redeem" : undefined),
             source: e.source,
-            accountId: e.accountId ?? undefined,
+            accountId: e.source === "insurance" ? (e.toAccountId ?? undefined) : (e.accountId ?? undefined),
             toAccountId: e.toAccountId ?? undefined,
-            cashAccountId: (isRedeemEditEntry ? e.toAccountId : e.accountId) ?? undefined,
+            // 保险 TxRecord 口径固定为 accountId = 资金账户、toAccountId = 保险账户，
+            // 不能按基金赎回方向（redeem 时 toAccountId 才是资金账户）去推。
+            cashAccountId: (e.source === "insurance"
+              ? e.accountId
+              : (isRedeemEditEntry ? e.toAccountId : e.accountId)) ?? undefined,
             toAccountName: e.toAccountName ?? undefined,
             fundArrivalDate: e.fundArrivalDate?.slice(0, 10),
             fundSourceEntryId: e.fundSourceEntryId ?? null,
@@ -1990,6 +2205,9 @@ export function DetailViewClient({
       filterKind: "dateRange",
       filterText: (e) => localDateKey(getDetailEntryDisplayDate(e, flowAccountIdOf(e))),
       sortValue: (e) => getDetailEntryDisplayDate(e, flowAccountIdOf(e)).getTime(),
+      // 双重排序时日期只取「YYYY-MM-DD」：让同一天内的先后交给次级列决定
+      // （例如「日期 + 金额」就是每天内按金额排），刻意打乱单列排序时的日内规范顺序。
+      sortValueCoarse: (e) => localDateKey(getDetailEntryDisplayDate(e, flowAccountIdOf(e))),
       // The date column shows this side's transaction date. For expense /
       // income rows that is the raw `date` (the posting date has its own
       // column — do not display it here). An investment redemption's cash leg
@@ -2007,6 +2225,13 @@ export function DetailViewClient({
       defaultHidden: accountColumnDefaultHidden,
       filterText: (e: DetailEntry) => accountColumnDisplayFallback(e).label,
       filterTitle: (e: DetailEntry) => accountColumnDisplayFallback(e).title,
+      truncate: true,
+      cellTitle: (e: DetailEntry) => {
+        const option = accountColumnDisplayFallback(e);
+        return enableAccountNavigation && option.id
+          ? t("detailView.navigateAccountTitle", { name: option.title || option.label })
+          : option.title || undefined;
+      },
       filterSearchText: (e: DetailEntry) => {
         const option = accountColumnDisplayFallback(e);
         return [
@@ -2020,8 +2245,7 @@ export function DetailViewClient({
       render: (e: DetailEntry) => {
         const option = accountColumnDisplayFallback(e);
         const text = option.label;
-        const title = option.title;
-        return renderNavigableAccountLabel(e, option.id, text, title, "block truncate text-slate-600");
+        return renderNavigableAccountLabel(e, option.id, text, "block truncate text-slate-600");
       },
     } satisfies AdvancedDataTableColumn<DetailEntry>] : []),
     {
@@ -2032,6 +2256,7 @@ export function DetailViewClient({
       hideable: true,
       filterKind: "dateRange",
       filterText: (e) => (e.postedAt ?? "").slice(0, 10),
+      sortValue: (e) => (e.postedAt ?? "").slice(0, 10),
       render: (e) => (
         <span className="tabular-nums text-slate-500">
           {e.postedAt ? formatDateDisplay(e.postedAt, dateDisplayFormat) : ""}
@@ -2173,6 +2398,8 @@ export function DetailViewClient({
       width: 140,
       minWidth: 90,
       filterText: (e) => detailCategoryLabel(e),
+      truncate: true,
+      cellTitle: (e) => detailCategoryLabel(e),
       render: (e) => {
         const text = detailCategoryLabel(e);
         // 合并还款汇总行：折叠箭头 + 笔数徽标。点箭头只切展示，不打开编辑窗
@@ -2182,24 +2409,12 @@ export function DetailViewClient({
           const expanded = expandedRepayGroups.has(groupId);
           return (
             <span className="flex min-w-0 items-center gap-1">
-              <button
-                type="button"
-                title={expanded ? t("detailView.collapseRepayGroup") : t("detailView.expandRepayGroup")}
-                aria-label={expanded ? t("detailView.collapseRepayGroup") : t("detailView.expandRepayGroup")}
-                aria-expanded={expanded}
-                onPointerDown={(event) => event.stopPropagation()}
-                onMouseDown={(event) => event.stopPropagation()}
-                onDoubleClick={(event) => event.stopPropagation()}
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  toggleRepayGroup(groupId);
-                }}
-                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-              >
-                {expanded ? "▾" : "▸"}
-              </button>
-              <span className="truncate text-slate-500" title={text}>{text || <span className="text-slate-300">-</span>}</span>
+              <RepayGroupToggleButton
+                expanded={expanded}
+                label={expanded ? t("detailView.collapseRepayGroup") : t("detailView.expandRepayGroup")}
+                onClick={() => toggleRepayGroup(groupId)}
+              />
+              <span className="truncate text-slate-500">{text || <span className="text-slate-300">-</span>}</span>
               <span className="shrink-0 rounded bg-slate-100 px-1 text-[10px] font-medium text-slate-500">
                 {t("detailView.repayGroupLegs", { count: e.groupEntryCount ?? 0 })}
               </span>
@@ -2207,7 +2422,7 @@ export function DetailViewClient({
           );
         }
         return (
-          <span className="block truncate text-slate-500" title={text}>
+          <span className="block truncate text-slate-500">
             {e.repayGroupLeg ? <span className="mr-1 text-slate-300">↳</span> : null}
             {text || <span className="text-slate-300">-</span>}
           </span>
@@ -2222,7 +2437,9 @@ export function DetailViewClient({
       hideable: true,
       defaultHidden: true,
       filterText: (e) => e.counterpartyInstitutionName ?? "",
-      render: (e) => <span className="block truncate text-slate-500" title={e.counterpartyInstitutionName ?? ""}>{e.counterpartyInstitutionName || <span className="text-slate-300">-</span>}</span>,
+      truncate: true,
+      cellTitle: (e) => e.counterpartyInstitutionName ?? "",
+      render: (e) => <span className="block truncate text-slate-500">{e.counterpartyInstitutionName || <span className="text-slate-300">-</span>}</span>,
     },
     {
       key: "related",
@@ -2238,6 +2455,14 @@ export function DetailViewClient({
       filterTitle: (e) => {
         const related = relatedAccountTarget(e);
         return accountDisplayFallback(related.id, related.name).title;
+      },
+      truncate: true,
+      cellTitle: (e) => {
+        const related = relatedAccountTarget(e);
+        const display = accountDisplayFallback(related.id, related.name);
+        return enableAccountNavigation && related.id
+          ? t("detailView.navigateAccountTitle", { name: display.title || display.label })
+          : display.title || undefined;
       },
       filterSearchText: (e) => {
         const related = relatedAccountTarget(e);
@@ -2265,7 +2490,7 @@ export function DetailViewClient({
       render: (e) => {
         const related = relatedAccountTarget(e);
         const display = accountDisplayFallback(related.id, related.name);
-        return renderNavigableAccountLabel(e, related.id, display.label, display.title, "block truncate text-slate-500");
+        return renderNavigableAccountLabel(e, related.id, display.label, "block truncate text-slate-500");
       },
     },
     ...(showRunningBalance ? [{
@@ -2320,22 +2545,14 @@ export function DetailViewClient({
                 >
                   <span className="truncate">{et.Tag?.name}</span>
                   {canRemoveTag ? (
-                    <button
-                      type="button"
-                      title={t("settings.tags.delete")}
-                      aria-label={t("settings.tags.delete")}
-                      onPointerDown={(event) => event.stopPropagation()}
-                      onMouseDown={(event) => event.stopPropagation()}
-                      onDoubleClick={(event) => event.stopPropagation()}
+                    <EntryTagRemoveButton
+                      label={t("settings.tags.delete")}
                       onClick={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
                         void openEntryEditor(e, isReconciledEntry(e), et.tagId);
                       }}
-                      className="inline-flex h-3 w-3 shrink-0 items-center justify-center rounded-full hover:bg-black/10"
-                    >
-                      <SpriteIcon name="x" className="h-2.5 w-2.5" />
-                    </button>
+                    />
                   ) : null}
                 </span>
               );
@@ -2355,9 +2572,11 @@ export function DetailViewClient({
       // 改走文本框包含匹配（`filterKind: "text"`）：零汇总、输入即筛。
       filterKind: "text",
       filterText: (e) => displayDetailRemark(e, flowAccountIdOf(e)),
+      truncate: true,
+      cellTitle: (e) => displayDetailRemark(e, flowAccountIdOf(e)),
       render: (e) => {
         const text = displayDetailRemark(e, flowAccountIdOf(e));
-        return <span className="block truncate text-slate-500" title={text}>{text}</span>;
+        return <span className="block truncate text-slate-500">{text}</span>;
       },
     },
     // 审计列三项（创建时间 / 最后修改时间 / 创建来源）集中放在「表头设置」列表最下方，
@@ -2414,11 +2633,11 @@ export function DetailViewClient({
         </span>
       ),
     },
-  ], [accountColumnDefaultHidden, accountColumnDisplayFallback, accountColumnTarget, resolvedAccountColumnLabel, accountColumnMode, accountDisplayFallback, accountId, accountOptionById, accountTypeFilterTextOf, buildEntryEditRequest, dateDisplayFormat, detailCategoryLabel, detailFlowAmountOf, entryProductTypeOf, expandedRepayGroups, flowAccountIdOf, inflowCls, outflowCls, openEntryEditor, relatedAccountDefaultHidden, relatedAccountTarget, renderNavigableAccountLabel, runningBalanceDefaultHidden, showAccountColumn, showRunningBalance, t, toggleRepayGroup]);
+  ], [accountColumnDefaultHidden, accountColumnDisplayFallback, accountColumnTarget, resolvedAccountColumnLabel, accountColumnMode, accountDisplayFallback, accountId, accountOptionById, accountTypeFilterTextOf, buildEntryEditRequest, dateDisplayFormat, detailCategoryLabel, detailFlowAmountOf, enableAccountNavigation, entryProductTypeOf, expandedRepayGroups, flowAccountIdOf, inflowCls, outflowCls, openEntryEditor, relatedAccountDefaultHidden, relatedAccountTarget, renderNavigableAccountLabel, runningBalanceDefaultHidden, showAccountColumn, showRunningBalance, t, toggleRepayGroup]);
 
   const customToolbarLeft = toolbarMode === "custom" ? (
     <div className="flex min-w-0 items-center gap-2">
-      {selectedCount > 0 ? <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} /> : null}
+      {selectedCount > 0 ? <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} /> : null}
       {selectedCount > 0 ? <BasicDetailBatchDeleteButton /> : null}
       {selectedCount > 0 && reconcileEnabled ? <BasicDetailBatchReconcileButton contextAccountId={reconcileAccountId} /> : null}
       {/* The reimbursement entry works both ways: with rows picked it pre-seeds the
@@ -2447,7 +2666,7 @@ export function DetailViewClient({
   /**
    * 「关联账户」列的展示 label → 账户 id。
    *
-   * 只靠行反查不够：从 URL 恢复筛选时表格只有首屏那一页（几十行），用户勾的账户
+   * 只靠行反查不够：从服务端保存的筛选恢复时表格只有首屏那一页（几十行），用户勾的账户
    * 往往不在这页里，漏斗候选快照也只有「打开漏斗」时才备好。账户清单是全量的，
    * 用它兜底才能把恢复出来的勾选真的下推成服务端条件（否则条件被丢掉，界面看起来
    * 就是「勾了筛选还是全部记录」）。
@@ -2457,8 +2676,8 @@ export function DetailViewClient({
     for (const option of accountOptions) {
       const label = accountDisplayFallback(option.id, null).label;
       if (label) map.set(label, option.id);
-      // `name` 是账户原始名，URL 上的 tableFilters 可能是它（例如从别处带过来的
-      // 深链），不能因为漏斗候选快照还没加载就反查落空、把 filters 整列删掉。
+      // `name` 是账户原始名，历史保存的筛选展示值可能是它（旧链接深链也一样），
+      // 不能因为漏斗候选快照还没加载就反查落空、把 filters 整列删掉。
       for (const alias of [option.name, option.label, option.fullLabel, option.listLabel, option.selectorLabel]) {
         if (alias && !map.has(alias)) map.set(alias, option.id);
       }
@@ -2658,7 +2877,13 @@ export function DetailViewClient({
                           toggleRepayGroup(groupId);
                           return;
                         }
-                        if (!edit && !customEditEvent) return;
+                        if ((!edit && !customEditEvent) || (entry.businessLinkCount ?? 0) > 0) {
+                          // 业务关联行（股票 / 场内基金 / 保险等）的列表行不带业务对象，
+                          // 直接按行构造 payload 会退化成通用编辑窗（ETF 会被当成开放式
+                          // 基金赎回）。这类行一律先按 id 取完整记录再决定开哪个窗。
+                          if (!entry.readOnly) void openEntryEditor(entry);
+                          return;
+                        }
                         dispatchEntryEdit({ entryId: entry.id, edit, customEditEvent });
                       }}
                       className={`flex min-h-[68px] w-full items-center gap-3 px-3 py-2.5 text-left ${entry.repayGroupLeg ? "bg-slate-50/60 pl-8" : ""} ${detailDateBackground && !entry.repayGroupLeg ? (entryIndex % 2 === 0 ? "bg-white/70" : "bg-white/40") : ""}`}
@@ -2851,7 +3076,7 @@ export function DetailViewClient({
       stickyRowActions={stickyRowActions}
       batchActionSlot={toolbarMode === "default" ? (
         <>
-          <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} />
+          <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} />
           <BasicDetailBatchDeleteButton />
           {reconcileEnabled ? <BasicDetailBatchReconcileButton contextAccountId={reconcileAccountId} /> : null}
           {batchExtraActions?.(entries)}
@@ -2878,6 +3103,7 @@ export function DetailViewClient({
       /* 徽标由 customToolbarLeft 钉在批量按钮右侧，ADT 只补筛选胶囊。 */
       showSelectionBadgeInCustomToolbar={false}
       sortable={sortable}
+      defaultSort={defaultSort}
       sortRows={(rows, currentSort) => {
         // The date column sorts by the canonical detail comparator so the whole
         // list mirrors with the direction: asc = day asc AND within-day asc

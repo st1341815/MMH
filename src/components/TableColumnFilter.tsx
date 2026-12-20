@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useI18n } from "@/lib/i18n";
 import { useOutsideClose } from "@/lib/client/useOutsideClose";
 import { DateStepper } from "@/components/DateStepper";
-import { useHint, useHintTrigger } from "@/components/HintLayer";
+import { TABLE_HINT_MAX_SHOWS, useHint, useHintTrigger } from "@/components/HintLayer";
 
 /** 「一个都不选」在筛选值里要占一个哨兵位；空数组的含义是「清除筛选＝全选」。 */
 const NO_MATCH_VALUE = "__NO_MATCH__";
@@ -317,7 +317,7 @@ export function TableColumnFilter({
   const keywordMatchedCount = visibleOptions.length;
   // 选项名被截断时用统一提示补全文（与表头提示同一套视觉和 300ms 触发）。
   const optionHint = useHintTrigger();
-  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }]);
+  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }], { maxShows: TABLE_HINT_MAX_SHOWS, countKey: "table-filter-trigger" });
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center gap-1">
@@ -424,25 +424,44 @@ export function TableColumnFilter({
                     checked ? "bg-blue-50 text-blue-700" : "text-slate-700 hover:bg-slate-50"
                   }`}
                 >
-                  <button
-                    type="button"
-                    // 勾选框是**唯一的多选入口**：勾上＝纳入这一条，取消＝排除这一条。
-                    // 候选值还没备齐时禁用：这时「排除它」会连没列出来的值一起排掉。
-                    disabled={!optionsComplete}
-                    // [FORK] 去掉上游的原生 title：一处是原生 tooltip 会盖在 HintLayer 药丸上
-                    // （check:hints 守卫也不放行表格层 title），另一处是禁用态按钮本就收不到
-                    // pointer 事件、提示弹不出来；候选值未备齐的信息已由弹层顶部琥珀条统一表达。
-                    onClick={(event) => {
+                  {/* [FORK] 这里不再给勾选框加原生 title：原生 tooltip 会盖在 HintLayer 药丸上
+                      （check:hints 守卫也不放行表格层 title），禁用态按钮本就收不到 pointer
+                      事件、提示弹不出来；候选值未备齐的信息改由下面这个 span 的 HintLayer 药丸统一表达。 */}
+                  <span
+                    className={`inline-flex shrink-0 ${optionsComplete ? "" : "cursor-not-allowed"}`}
+                    onClick={optionsComplete ? undefined : (event) => event.stopPropagation()}
+                    onPointerEnter={optionsComplete ? undefined : (event) => {
+                      if (event.pointerType === "touch") return;
                       event.stopPropagation();
-                      toggleValue(value);
+                      optionHint.enter(event.currentTarget, {
+                        key: `table-filter-option-lock:${value}`,
+                        countKey: "table-filter-option-lock",
+                        maxShows: TABLE_HINT_MAX_SHOWS,
+                        items: [{ id: "option-lock", label: t("tableFilter.optionsLoading"), wrap: true }],
+                      });
                     }}
-                    className={`flex h-3.5 w-3.5 items-center justify-center rounded border text-[10px] ${
-                      checked ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-transparent"
-                    } ${optionsComplete ? "" : "cursor-not-allowed opacity-50"}`}
-                    aria-label={t("tableFilter.checkRow", { value })}
+                    onPointerLeave={optionsComplete ? undefined : (event) => {
+                      event.stopPropagation();
+                      optionHint.leave(`table-filter-option-lock:${value}`);
+                    }}
                   >
-                    ✓
-                  </button>
+                    <button
+                      type="button"
+                      // 勾选框是**唯一的多选入口**：勾上＝纳入这一条，取消＝排除这一条。
+                      // 候选值还没备齐时禁用：这时「排除它」会连没列出来的值一起排掉。
+                      disabled={!optionsComplete}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleValue(value);
+                      }}
+                      className={`flex h-3.5 w-3.5 items-center justify-center rounded border text-[10px] ${
+                        checked ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-transparent"
+                      } ${optionsComplete ? "" : "pointer-events-none opacity-50"}`}
+                      aria-label={t("tableFilter.checkRow", { value })}
+                    >
+                      ✓
+                    </button>
+                  </span>
                   <button
                     type="button"
                     // 选项名与整行同一语义：单选这一条。多选请点前面的勾选框。
@@ -496,7 +515,7 @@ export function DateRangeColumnFilter({
   useOutsideClose(rootRef, open, onClose);
 
   const active = !!from || !!to;
-  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }]);
+  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }], { maxShows: TABLE_HINT_MAX_SHOWS, countKey: "table-filter-trigger" });
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center gap-1">
@@ -594,7 +613,7 @@ export function NumberRangeColumnFilter({
   useOutsideClose(rootRef, open, onClose);
 
   const active = !!from || !!to;
-  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }]);
+  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }], { maxShows: TABLE_HINT_MAX_SHOWS, countKey: "table-filter-trigger" });
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center gap-1">
@@ -705,7 +724,7 @@ export function TextColumnFilter({
   useOutsideClose(rootRef, open, onClose);
 
   const active = value.trim().length > 0;
-  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }]);
+  const triggerHint = useHint(`table-filter-trigger:${label}`, [{ label: filterTitle }], { maxShows: TABLE_HINT_MAX_SHOWS, countKey: "table-filter-trigger" });
 
   function apply() {
     onChange(draft.trim());
