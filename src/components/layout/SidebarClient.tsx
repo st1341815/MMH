@@ -22,7 +22,6 @@ import {
   Table2,
   List,
   LogOut,
-  MessageSquare,
   ReceiptText,
   X,
 } from "lucide-react";
@@ -1862,14 +1861,6 @@ export function SidebarClient({
               iconSize={15}
               className="flex h-7 w-6 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:text-slate-300"
             />
-            <Link
-              href="/settings/feedback"
-              className="flex h-7 w-6 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800"
-              {...hintProps("sidebar:feedback", t("settings.feedback.buttonTitle"))}
-              aria-label={t("settings.feedback.buttonTitle")}
-            >
-              <MessageSquare size={15} />
-            </Link>
             <NotificationBell collapsed={false} />
           </div>
           <div className="ml-auto flex items-center justify-end gap-1">

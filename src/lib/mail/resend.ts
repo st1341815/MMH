@@ -50,17 +50,6 @@ export function getEnvResendConfig(): ResendConfig | null {
   return { apiKey, from };
 }
 
-/**
- * Project-owned feedback key. This is deliberately separate from the general
- * RESEND_API_KEY so feedback is the only route that can use it.
- */
-function getFeedbackResendConfig(): ResendConfig | null {
-  const apiKey = (process.env.MMH_FEEDBACK_RESEND_API_KEY ?? "").trim();
-  if (!apiKey) return null;
-  const from = (process.env.MMH_FEEDBACK_RESEND_FROM ?? "").trim() || RESEND_FROM;
-  return { apiKey, from };
-}
-
 /** Reads the Resend config from the SystemSetting table or env. */
 async function getDbResendConfig(): Promise<ResendConfig | null> {
   try {
@@ -166,11 +155,6 @@ async function sendWithResendConfig(cfg: ResendConfig | null, params: ResendSend
 
 export async function sendEmailByResend(params: ResendSendParams) {
   return sendWithResendConfig(await resolveResendConfig(), params);
-}
-
-/** Sends through the feedback-only project key; callers must not use it for user mail. */
-export async function sendFeedbackEmailByResend(params: ResendSendParams) {
-  return sendWithResendConfig(getFeedbackResendConfig(), params);
 }
 
 export function formatResendSendError(input: { message?: string; name?: string; error?: string } | null, status: number) {

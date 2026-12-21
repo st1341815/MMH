@@ -38,7 +38,10 @@ const settingsCatalog = rawCatalog as SettingsCatalog;
 // settings home or the sidebar nav unless explicitly revealed, while their
 // direct URLs remain accessible. Remove an id from this set to restore the
 // entry unconditionally.
-const HIDDEN_SETTINGS_ITEM_IDS = new Set<string>(["sponsor"]);
+//
+// [FORK] 「支持与反馈」组（意见建议 / 赞助支持）已整组从 catalog.json 删除，
+// 这里目前没有需要默认隐藏的条目；机制保留，留给后续要「条件才显示」的入口。
+const HIDDEN_SETTINGS_ITEM_IDS = new Set<string>();
 
 function isItemHidden(itemId: string, revealedIds: Set<string>): boolean {
   return HIDDEN_SETTINGS_ITEM_IDS.has(itemId) && !revealedIds.has(itemId);
@@ -46,9 +49,9 @@ function isItemHidden(itemId: string, revealedIds: Set<string>): boolean {
 
 /**
  * Build the settings catalog for a surface, optionally revealing currently
- * hidden items (e.g. "sponsor") by their id. The reveal list is decided by
- * the caller (typically a server-side visibility check), keeping this module
- * free of database access.
+ * hidden items by their id. The reveal list is decided by the caller
+ * (typically a server-side visibility check), keeping this module free of
+ * database access.
  */
 export function getSettingsCatalogForSurface(surface: SettingsSurface, revealHiddenIds?: string[]): SettingsCatalog {
   const revealed = new Set(revealHiddenIds ?? []);
@@ -185,7 +188,6 @@ const SETTINGS_GROUP_LABEL_KEYS: Record<string, string> = {
   automation: "settings.group.automation",
   display: "settings.group.display",
   system: "settings.group.system",
-  feedback: "settings.group.feedback",
 };
 
 const SETTINGS_GROUP_DESCRIPTION_KEYS: Record<string, string> = {
@@ -194,7 +196,6 @@ const SETTINGS_GROUP_DESCRIPTION_KEYS: Record<string, string> = {
   automation: "settings.group.automation.desc",
   display: "settings.group.display.desc",
   system: "settings.group.system.desc",
-  feedback: "settings.group.feedback.desc",
 };
 
 const SETTINGS_ITEM_LABEL_KEYS: Record<string, string> = {
@@ -222,8 +223,6 @@ const SETTINGS_ITEM_LABEL_KEYS: Record<string, string> = {
   "system-update": "settings.systemUpdate",
   // [FORK] 手机网关
   gateway: "settings.gateway",
-  feedback: "settings.feedback",
-  sponsor: "settings.sponsor",
 };
 
 const SETTINGS_ITEM_DESCRIPTION_KEYS: Record<string, string> = {
@@ -253,8 +252,6 @@ const SETTINGS_ITEM_DESCRIPTION_KEYS: Record<string, string> = {
   "system-update": "settings.item.system-update.desc",
   // [FORK] 手机网关
   gateway: "settings.item.gateway.desc",
-  feedback: "settings.item.feedback.desc",
-  sponsor: "settings.item.sponsor.desc",
 };
 
 function localize(t: TranslateFn, key: string | undefined, fallback: string): string {

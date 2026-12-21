@@ -33,7 +33,7 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
   const isMobileDevice = useIsMobileDevice();
 
   // Refresh the nav from the catalog API after mount so conditionally hidden
-  // entries (e.g. the sponsor page) appear when the server unlocks them.
+  // entries appear when the server unlocks them.
   useEffect(() => {
     let cancelled = false;
     fetch("/api/v1/settings/catalog?surface=web")

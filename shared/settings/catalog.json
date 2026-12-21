@@ -220,30 +220,6 @@
           "apiRefs": ["/api/v1/settings/system-update"]
         }
       ]
-    },
-    {
-      "id": "feedback",
-      "label": "支持与反馈",
-      "description": "赞助开发、反馈问题和建议",
-      "items": [
-        {
-          "id": "feedback",
-          "label": "意见建议",
-          "description": "通过邮件向我们反馈问题和建议",
-          "icon": "mail",
-          "surfaces": ["web"],
-          "webHref": "/settings/feedback",
-          "apiRefs": ["/api/v1/settings/feedback"]
-        },
-        {
-          "id": "sponsor",
-          "label": "赞助支持",
-          "description": "如果 MMH 对你有帮助，可以请作者喝杯咖啡",
-          "icon": "heart",
-          "surfaces": ["web"],
-          "webHref": "/settings/sponsor"
-        }
-      ]
     }
   ]
 }

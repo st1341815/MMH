@@ -6,7 +6,6 @@ import { cookies } from "next/headers";
 import { IconSprite } from "@/components/IconSprite";
 import { ModalDragController } from "@/components/ModalDragController";
 import { PwaServiceWorkerRegistration } from "@/components/PwaServiceWorkerRegistration";
-import { ClientLogCollector } from "@/components/ClientLogCollector";
 import { ClearableInputsHost } from "@/components/ClearableInputsHost";
 import { HintLayer } from "@/components/HintLayer";
 import { I18nProvider } from "@/components/I18nProvider";
@@ -309,7 +308,6 @@ export default async function RootLayout({
         <ClearableInputsHost />
         <HintLayer />
         <PwaServiceWorkerRegistration />
-        <ClientLogCollector />
         <Script
           id="performance-measure-guard"
           strategy="beforeInteractive"
