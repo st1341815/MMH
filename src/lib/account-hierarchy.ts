@@ -1,4 +1,5 @@
 import { normalizeCurrency } from "@/lib/currency";
+import { supportsMultiCurrencyHierarchy } from "@/lib/account-kind-utils";
 
 /**
  * 多币种父账户（聚合账户）层级 —— 纯函数部分，客户端与服务端共用。
@@ -19,6 +20,30 @@ type AccountHierarchyLike = {
 /** 父账户（聚合账户）：只参与统计。 */
 export function isAggregateAccount(account?: AccountHierarchyLike | null): boolean {
   return account?.isAggregate === true;
+}
+
+type MultiCurrencyAccountLike = {
+  kind?: string | null;
+  parentId?: string | null;
+  isAggregate?: boolean | null;
+  allowForeignCurrency?: boolean | null;
+};
+
+/**
+ * 多币种账户（2026-12-22 用户裁定统一口径）：账户设置里这类账户不显示本位币，
+ * 而是显示「多币种」。聚合父账户是多币种壳；根账户看多币种开关（默认现金/信用卡开启，
+ * 其他账户默认本币）；币种子户各自按币种显示，不参与此判定。
+ */
+export function isMultiCurrencyAccount(account?: MultiCurrencyAccountLike | null): boolean {
+  if (!account || !supportsMultiCurrencyHierarchy(account.kind)) return false;
+  if (account.allowForeignCurrency === false) return false;
+  if (account.isAggregate === true) return true;
+  return !account.parentId;
+}
+
+/** @deprecated 使用 isMultiCurrencyAccount；保留别名兼容既有调用。 */
+export function isMultiCurrencyCreditCard(account?: MultiCurrencyAccountLike | null): boolean {
+  return isMultiCurrencyAccount(account);
 }
 
 /** 可记账账户：子账户或未升级的普通账户。写入路径必须落到这一级。 */

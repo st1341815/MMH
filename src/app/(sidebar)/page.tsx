@@ -73,7 +73,7 @@ import {
 } from "@/lib/server/credit-bill-entry-channel";
 import { readableTagWhere } from "@/lib/server/tag-scope";
 import { prepareEntryUndo, saveEntryUndo } from "@/lib/server/entry-undo";
-import { getCreditBillAccountIds } from "@/lib/server/credit-card-institution-settings";
+import { getCreditBillAccountIds, getCreditBillFamilyAccountIds } from "@/lib/server/credit-card-institution-settings";
 import { formatCurrencyMoney, formatMoney } from "@/lib/format";
 import { pnlClassFromRedUp } from "@/lib/client/colors";
 import { getServerAccountDropdownGroupBy } from "@/lib/server/account-dropdown-group-by";
@@ -115,7 +115,7 @@ import { SIDEBAR_CREDIT_CARD_LABEL_TEMPLATE,
   normalizeCreditCardLabelTemplate,
   resolveAccountTableLabel,
   stripVisibleHoverParts, accountRenderSettings } from "@/lib/account-display";
-import { getInvestmentAccountView, isCashLedgerAccount, isDepositAccount, isIncomeExpensePostingAccount, isIncomeExpensePostingOrDepositAccount, isInsuranceCashAccount, isLoanOrSettlementAccountKind, isPureInvestmentAccount,  isTransferDropdownAccount } from "@/lib/account-kind-utils";
+import { getInvestmentAccountView, isCashLedgerAccount, isDepositAccount, isIncomeExpensePostingAccount, isIncomeExpensePostingOrDepositAccount, isInsuranceCashAccount, isLoanOrSettlementAccountKind, isPureInvestmentAccount, isTransferOptionSourceAccount } from "@/lib/account-kind-utils";
 import { ALL_CASH_DETAIL_SCOPE_ID, cashLedgerAccountIdsOf, cashLedgerFlowAccountId } from "@/lib/all-cash-entries";
 import { normalizeLoanType, resolveLoanTypeValue } from "@/lib/loan-type";
 import { resolveQuantityDecimals } from "@/lib/fund/unit-precision";
@@ -621,6 +621,14 @@ export default async function Home({
     ? await getCreditBillAccountIds(prisma, selectedAccount)
     : [];
   const billStorageAccountId = billAccountIds[0] ?? selectedAccount?.id ?? "";
+  // 多币种信用卡的父壳/子户视图：通道要覆盖整张卡族（父壳+全部币种子户），否则跨币种
+  // 消费/还款行两侧都不在账单组里，外币结转链与明细都看不到（2026-12-21 报障）。
+  // 卡族是账单组的**扩展**而不是替换：合并账单组里其它卡（同机构同所有人同币种）
+  // 的明细必须保留——卡族并集（2026-12-22 用户报障：2615 华夏合并账单看不到其它卡明细）。
+  const billFamilyAccountIds = selectedAccount && isBillAccount
+    ? await getCreditBillFamilyAccountIds(prisma, selectedAccount)
+    : [];
+  const billChannelAccountIds = [...new Set([...billAccountIds, ...billFamilyAccountIds])];
   const isLiabilityAccount = isLoanOrSettlementAccountKind(selectedAccount?.kind);
   const isInvestAccount = selectedAccount ? isPureInvestmentAccount(selectedAccount) : false;
   // 电子钱包视图表头的货基入口（2026-11-19 用户裁定：设定属于这只钱包，入口就放在
@@ -690,8 +698,8 @@ export default async function Home({
   // 周期失效判定全部从这一份派生（见 `credit-bill-entry-channel.ts`）。
   // `loadCreditBillEntryChannel` 是 React `cache()`，同一次渲染里再取是同一个对象。
   const billEntryChannel =
-    view === "bill" && isBillAccount && billAccountIds.length > 0
-      ? await loadCreditBillEntryChannel(householdId, creditBillScopeKey(billAccountIds))
+    view === "bill" && isBillAccount && billChannelAccountIds.length > 0
+      ? await loadCreditBillEntryChannel(householdId, creditBillScopeKey(billChannelAccountIds))
       : EMPTY_CREDIT_BILL_ENTRY_CHANNEL;
 
   const hid = { householdId };
@@ -1245,9 +1253,14 @@ export default async function Home({
 
   const accountDisplayValueById = new Map<string, number>();
   for (const account of accounts) {
-    // 父账户（聚合账户）没有明细：余额只能用子户按本位币折算后维护进去的
-    // `account.balance`，明细口径会把它算成 0（2026-10-18）。
-    const value = account.isAggregate
+    // 信用卡余额来自账单周期，这份汇总里一律不计（与单卡口径一致，见
+    // getMaintainedAccountBalances）；多币种信用卡父卡也不能退到 account.balance，
+    // 否则升级后净值会凭空多出一份欠款。
+    const value = account.kind === AccountKind.bank_credit
+      ? 0
+      // 父账户（聚合账户）没有明细：余额只能用子户按本位币折算后维护进去的
+      // `account.balance`，明细口径会把它算成 0（2026-10-18）。
+      : account.isAggregate
       ? toNumber(account.balance)
       // 投资账户没有「余额」这回事（2026-12-09 用户口径）：资金账户才有余额，
       // 投资账户一律是市值。`Account.balance` 对投资账户没有意义，绝不能兜底，
@@ -1364,12 +1377,13 @@ export default async function Home({
       // 「转入账户已经是子账户」，避免再问「是否创建子账户」（2026-10-18）。
       accountParentId: a.parentId ?? null,
       linkedFundCode: a.linkedFundCode ?? null,
+      allowForeignCurrency: a.allowForeignCurrency !== false,
     };
   });
 
   // Build hierarchical SmartSelect options: grouped by AccountGroup (isHeader),
   // ungrouped accounts shown flat with institution as subLabel
-  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionName?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null; searchAliases?: string[] };
+  type SSOpt = { id: string; label: string; subLabel?: string; title?: string; isHeader?: boolean; isGroup?: boolean; parentId?: string; accountParentId?: string | null; kind?: string | null; investProductType?: string | null; liabilityDirection?: string | null; institutionId?: string | null; institutionName?: string | null; institutionType?: string | null; counterpartyId?: string | null; counterpartyName?: string | null; isSettlementAccount?: boolean | null; isConsumerLoan?: boolean | null; billingDay?: number | null; currency?: string | null; isAggregate?: boolean | null; linkedFundCode?: string | null; allowForeignCurrency?: boolean | null; searchAliases?: string[] };
   /** 只进搜索、不显示的别名：机构全称（标签里只有简称，见 SmartSelectOption.searchAliases）。 */
   const accountSSSearchAliases = (a: { institutionFullName?: string | null; institutionName?: string | null }) =>
     Array.from(new Set([a.institutionFullName?.trim(), a.institutionName?.trim()].filter((value): value is string => !!value)));
@@ -1384,8 +1398,9 @@ export default async function Home({
     }
     return result.join(" · ");
   };
-  function buildAccountSSOptions(filter?: (a: typeof accountOptions[number]) => boolean): SSOpt[] {
-    const filtered = filter && restrictAccountTypes ? accountOptions.filter(filter) : accountOptions;
+  function buildAccountSSOptions(filter?: (a: typeof accountOptions[number]) => boolean, sourceAccounts?: typeof accountOptions): SSOpt[] {
+    const baseAccounts = sourceAccounts ?? accountOptions;
+    const filtered = filter && restrictAccountTypes ? baseAccounts.filter(filter) : baseAccounts;
 
     // 2026-11-13：分组维度可切换（设置 → 显示 → 账户下拉分组）。owner 保持历史行为，
     // 另外两档按自定义分组标签 / 机构切节，未设置该维度的账户排到列表尾部（无表头）。
@@ -1420,7 +1435,9 @@ export default async function Home({
           billingDay: a.billingDay ?? null,
           currency: a.currency ?? null,
           isAggregate: a.isAggregate === true,
+          accountParentId: a.accountParentId ?? null,
           linkedFundCode: a.linkedFundCode ?? null,
+          allowForeignCurrency: a.allowForeignCurrency !== false,
           searchAliases: accountSSSearchAliases(a),
         }));
       return [
@@ -1467,7 +1484,9 @@ export default async function Home({
         billingDay: a.billingDay ?? null,
         currency: a.currency ?? null,
         isAggregate: a.isAggregate === true,
+        accountParentId: a.accountParentId ?? null,
         linkedFundCode: a.linkedFundCode ?? null,
+        allowForeignCurrency: a.allowForeignCurrency !== false,
         searchAliases: accountSSSearchAliases(a),
       }));
 
@@ -1492,7 +1511,9 @@ export default async function Home({
       billingDay: a.billingDay ?? null,
       currency: a.currency ?? null,
       isAggregate: a.isAggregate === true,
+      accountParentId: a.accountParentId ?? null,
       linkedFundCode: a.linkedFundCode ?? null,
+      allowForeignCurrency: a.allowForeignCurrency !== false,
       searchAliases: accountSSSearchAliases(a),
     }));
 
@@ -1536,6 +1557,7 @@ export default async function Home({
         subLabel: display.subLabel,
         currency: a.currency ?? "CNY",
         isAggregate: a.isAggregate === true,
+        allowForeignCurrency: a.allowForeignCurrency !== false,
       };
     });
   const investmentAccountOptions = accounts
@@ -1632,12 +1654,17 @@ export default async function Home({
   const isStockTransferEligibleAccount = (a: (typeof accountOptions)[number]) =>
     (!restrictAccountTypes || a.kind === "bank_debit" || a.kind === "ewallet")
     && (!transferOwnerGroupId || a.groupId === transferOwnerGroupId);
+  // 多币种信用卡的聚合父卡也要进转账来源：表单按「一张卡」呈现（币种子户仍在来源里，
+  // 用于隐藏子户、以及编辑旧转账腿时反查币种），由服务端按交易货币解析到币种子户落账。
+  const transferSourceAccounts = view === "investstock"
+    ? accountOptions
+    : accountOptions.filter((a) => isTransferOptionSourceAccount(a));
   const transferAccountSSOptions = view === "investstock"
     ? buildAccountSSOptions(isStockTransferEligibleAccount)
-    : buildAccountSSOptions((a) => isTransferDropdownAccount(a));
+    : buildAccountSSOptions((a) => isTransferOptionSourceAccount(a), transferSourceAccounts);
   const transferAccountOptions = view === "investstock"
     ? accountOptions.filter(isStockTransferEligibleAccount)
-    : accountOptions.filter((a) => isTransferDropdownAccount(a));
+    : transferSourceAccounts;
   const stockAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "stock");
   const exchangeFundAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "exchange_fund");
   const propertyAccountSSOptions = buildAccountSSOptions(a => a.kind === "investment" && a.investProductType === "property");
@@ -3535,6 +3562,7 @@ export default async function Home({
                 isCreditCardAccount={isBillAccount} showInvestment={isInvestAccount} action={createTransaction} editAction={updateTransactionFromDialog}
                 allTags={tags.map(t => ({ id: t.id, name: t.name, color: t.color, isActive: t.isActive }))}
                 hideTrigger
+                baseCurrency={baseCurrency}
               />
               {/* 手机端底部「记一笔」：根路由 /（全部收支记录、账户明细）没有移动端表单时，
                   事件无人接收，点了等于没反应。桌面弹窗与它是两套 UI，靠事件名区分（见 MobileNavigation）。
@@ -3544,6 +3572,8 @@ export default async function Home({
                   id: item.id,
                   name: item.name,
                   kind: String(item.kind),
+                  isAggregate: item.isAggregate === true,
+                  parentId: item.parentId ?? null,
                   currency: item.currency,
                   numberMasked: item.numberMasked,
                   groupId: item.groupId,
@@ -3733,6 +3763,7 @@ export default async function Home({
                 createAction={createTransaction}
                 editAction={editInvestment}
                 renewAction={renewDeposit}
+                payInterestAction={payDepositInterest}
               />
               <DepositFormModal
                 mode="edit"
@@ -3746,6 +3777,8 @@ export default async function Home({
                 nestedFieldData={nestedFieldData}
                 createAction={createTransaction}
                 editAction={editInvestment}
+                renewAction={renewDeposit}
+                payInterestAction={payDepositInterest}
               />
               <InsuranceFormModal
                 mode="create"

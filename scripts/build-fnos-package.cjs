@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const rawVersion = process.env.FNOS_PACKAGE_VERSION || pkg.version || "0.1.0";
 const version = normalizeFnosVersion(rawVersion);
-const osMinVersion = process.env.FNOS_OS_MIN_VERSION || "0.9.0";
+const osMinVersion = process.env.FNOS_OS_MIN_VERSION || "1.1.3100";
 const packageReleaseNotes = typeof pkg.mmhReleaseNotes === "string" ? pkg.mmhReleaseNotes.trim() : "";
 const packageManifestNotes = String(process.env.FNOS_PACKAGE_MANIFEST_CHANGELOG || pkg.mmhFnosManifestChangelog || "").trim();
 const runtimeReleaseNotes = process.env.FNOS_PACKAGE_CHANGELOG || packageReleaseNotes || "更新 MMH 飞牛 SQLite 原生包，优化本地安装、启动和更新验证流程。";
@@ -1713,18 +1713,19 @@ resolve_node_bin () {
         ;;
     esac
   fi
-  # 应用中心「Node.js 22」依赖优先于 /usr/local/bin/node：后者是用户自己装的
-  # Node（可能就是 24），把它排在前面会让 external-node 变体挑到一个非 22 的
-  # 运行时；依赖装上了就先用依赖，用户想覆盖就显式写 MMH_NODE_BIN。
+  # 设备上已有的 Node（用户自装，如 Node 24）优先于应用中心「Node.js 22」依赖：
+  # 两者都满足 ≥22 时没必要为 MMH 多养一个运行时。select_node_bin 会对这里的
+  # 返回值做主版本校验（≥ MMH_MIN_NODE_MAJOR），不达标自动回落到 nodejs_v22
+  # 依赖；用户想指定就用显式 MMH_NODE_BIN。
   for candidate in \
+    /usr/local/bin/node \
     /var/apps/nodejs_v22/bin/node \
     /var/apps/nodejs_v22/app/bin/node \
     /vol*/@appcenter/nodejs_v22/bin/node \
     /vol*/@appcenter/nodejs_v22/app/bin/node \
     /vol*/@appcenter/nodejs_v22/*/bin/node \
     /vol*/@appcenter/nodejs_v22/*/app/bin/node \
-    /vol*/@appcenter/nodejs_v22/*/node \
-    /usr/local/bin/node; do
+    /vol*/@appcenter/nodejs_v22/*/node; do
     [ -x "$candidate" ] && { printf '%s' "$candidate"; return 0; }
   done
   candidate="$(command -v node 2>/dev/null || true)"
@@ -1745,8 +1746,9 @@ node_major_version () {
 }
 
 # Prefer the Node.js the user installed (major >= MMH_MIN_NODE_MAJOR, default 22);
-# fall back to the bundled runtime when there is none, or when the installed one is
-# too old for the better-sqlite3 prebuild. An explicit MMH_NODE_BIN still wins, and
+# fall back to the App Center nodejs_v22 dependency, then to the bundled runtime
+# when there is none, or when everything discovered is too old for the
+# better-sqlite3 prebuild. An explicit MMH_NODE_BIN still wins, and
 # external-node payloads (no bundled runtime) keep using discovery alone.
 select_node_bin () {
   local preferred major minimum="\${MMH_MIN_NODE_MAJOR:-22}"
@@ -1758,6 +1760,24 @@ select_node_bin () {
       return 0
     fi
   fi
+  # 首选候选太旧（< MMH_MIN_NODE_MAJOR，例如用户装了 Node 18）：再试应用中心
+  # nodejs_v22 依赖的固定路径，依赖在而 resolve_node_bin 首选中它之前被旧 Node
+  # 挡住时从这里救回。外部变体没有 bundled runtime 兜底，必须走完这条。
+  for candidate in \
+    /var/apps/nodejs_v22/bin/node \
+    /var/apps/nodejs_v22/app/bin/node \
+    /vol*/@appcenter/nodejs_v22/bin/node \
+    /vol*/@appcenter/nodejs_v22/app/bin/node \
+    /vol*/@appcenter/nodejs_v22/*/bin/node \
+    /vol*/@appcenter/nodejs_v22/*/app/bin/node \
+    /vol*/@appcenter/nodejs_v22/*/node; do
+    [ -x "$candidate" ] || continue
+    major="$(node_major_version "$candidate" || true)"
+    if [ -n "$major" ] && [ "$major" -ge "$minimum" ] 2>/dev/null; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
   if [ -n "\${BUNDLED_NODE_BIN:-}" ] && [ -x "$BUNDLED_NODE_BIN" ]; then
     printf '%s' "$BUNDLED_NODE_BIN"
     return 0
@@ -3959,6 +3979,65 @@ const MIGRATIONS = [
       createCreditCardCreditLimitTable(db);
     },
   },
+  {
+    // 2026-12-21 信用卡账单按币种分开：BillOverride 加 currency 与账务摘要五列，
+    // 唯一键扩成 (accountId, statementMonth, currency)。存量行全部视为人民币账单。
+    // 与 prisma/migrations/20261221_add_bill_override_currency 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261221_add_bill_override_currency",
+    description: "Add BillOverride.currency and statement summary columns, unique per currency",
+    apply(db) {
+      rebuildBillOverrideCurrency(db);
+    },
+  },
+  {
+    version: "20261221_add_sponsor_tip_intent_link",
+    description: "Link sponsor tips to tip-server intents (donor identity + confirmation timestamp)",
+    apply(db) {
+      if (tableExists(db, "SponsorTipIntent")) {
+        addColumnIfMissing(db, "SponsorTipIntent", "confirmedAt", "DATETIME");
+        addColumnIfMissing(db, "SponsorTipIntent", "tipIntentId", "TEXT");
+        db.exec('CREATE UNIQUE INDEX IF NOT EXISTS "SponsorTipIntent_tipIntentId_key" ON "SponsorTipIntent"("tipIntentId")');
+      }
+    },
+  },
+  {
+    // 2026-12-21 多币种信用卡开关：Account.allowForeignCurrency 默认开启，存量卡与升级前
+    // 行为一致。与 prisma/migrations/20261221_add_account_allow_foreign_currency 及
+    // build-win-desktop.cjs 的 applyRuntimeMigrations 同义。
+    version: "20261221_account_allow_foreign_currency",
+    description: "Add Account.allowForeignCurrency for multi-currency credit cards",
+    apply(db) {
+      if (tableExists(db, "Account")) {
+        addColumnIfMissing(db, "Account", "allowForeignCurrency", "BOOLEAN NOT NULL DEFAULT 1");
+      }
+    },
+  },
+  {
+    // 2026-12-22 多币种开关泛化：现金与信用卡默认多币种，其余默认本币。
+    // 存量非现金/非信用卡单账户回填为关闭，历史多币种父/子账户保留开启。
+    // 与 prisma/migrations/20261222_account_allow_foreign_currency_defaults 同义。
+    version: "20261222_account_allow_foreign_currency_defaults",
+    description: "Backfill Account.allowForeignCurrency for non-cash/non-credit accounts",
+    apply(db) {
+      if (tableExists(db, "Account")) {
+        db.exec(
+          "UPDATE \\\"Account\\\" SET \\\"allowForeignCurrency\\\" = 0 WHERE \\\"allowForeignCurrency\\\" = 1 AND \\\"kind\\\" NOT IN ('cash', 'bank_credit') AND \\\"isAggregate\\\" = 0 AND \\\"parentId\\\" IS NULL",
+        );
+      }
+    },
+  },
+  {
+    // 2026-12-25 「交易明细单击即复选」开关。household-preferences 走全列 findUnique，
+    // 存量库缺列会让首屏/侧边栏抛 "no such column"。与 prisma/migrations/
+    // 20261225_add_detail_select_on_row_click 及 build-win-desktop.cjs 同义。
+    version: "20261225_add_detail_select_on_row_click",
+    description: "Add HouseholdPreference.detailSelectOnRowClick",
+    apply(db) {
+      if (!tableExists(db, "HouseholdPreference")) return;
+      addColumnIfMissing(db, "HouseholdPreference", "detailSelectOnRowClick", "BOOLEAN NOT NULL DEFAULT 1");
+    },
+  },
 ];
 
 // 到期日「周年 − 1 天」→ 周年；返回 null 表示不是旧口径。
@@ -4035,6 +4114,72 @@ function rebuildDebtAgreementToAccount(db) {
   db.exec("DROP TABLE " + quoteIdent("DebtAgreement__account_fix"));
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS " + quoteIdent("DebtAgreement_accountId_key") + " ON " + quoteIdent("DebtAgreement") + "(" + quoteIdent("accountId") + ")");
   db.exec("CREATE INDEX IF NOT EXISTS " + quoteIdent("DebtAgreement_householdId_dueDate_idx") + " ON " + quoteIdent("DebtAgreement") + "(" + quoteIdent("householdId") + ", " + quoteIdent("dueDate") + ")");
+}
+
+function rebuildBillOverrideCurrency(db) {
+  if (!tableExists(db, "BillOverride")) return;
+  const columns = db.prepare("PRAGMA table_info(" + quoteIdent("BillOverride") + ")").all().map((column) => column.name);
+  if (!columns.length) return;
+  const requiredColumns = ["currency", "previousBalance", "paidAmount", "newCharges", "adjustments", "interest"];
+  if (requiredColumns.every((column) => columns.includes(column))) return;
+
+  for (const indexName of [
+    "BillOverride_accountId_statementMonth_key",
+    "BillOverride_accountId_statementMonth_currency_key",
+    "BillOverride_accountId_idx",
+    "BillOverride_statementMonth_idx",
+  ]) {
+    db.exec("DROP INDEX IF EXISTS " + quoteIdent(indexName));
+  }
+  db.exec("DROP TABLE IF EXISTS " + quoteIdent("BillOverride__currency_fix"));
+  db.exec("ALTER TABLE " + quoteIdent("BillOverride") + " RENAME TO " + quoteIdent("BillOverride__currency_fix"));
+  db.exec(
+    "CREATE TABLE " + quoteIdent("BillOverride") + " (" +
+      '"id" TEXT NOT NULL PRIMARY KEY, ' +
+      '"accountId" TEXT NOT NULL, ' +
+      '"statementMonth" TEXT NOT NULL, ' +
+      '"currency" TEXT NOT NULL DEFAULT \\'CNY\\', ' +
+      '"amount" DECIMAL NOT NULL, ' +
+      '"previousBalance" DECIMAL, ' +
+      '"paidAmount" DECIMAL, ' +
+      '"newCharges" DECIMAL, ' +
+      '"adjustments" DECIMAL, ' +
+      '"interest" DECIMAL, ' +
+      '"note" TEXT, ' +
+      '"createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, ' +
+      '"updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, ' +
+      'CONSTRAINT "BillOverride_accountId_fkey" FOREIGN KEY ("accountId") REFERENCES "Account"("id") ON DELETE CASCADE ON UPDATE CASCADE' +
+    ")",
+  );
+  const targetColumns = [
+    "id",
+    "accountId",
+    "statementMonth",
+    "currency",
+    "amount",
+    "previousBalance",
+    "paidAmount",
+    "newCharges",
+    "adjustments",
+    "interest",
+    "note",
+    "createdAt",
+    "updatedAt",
+  ];
+  const selectParts = targetColumns.map((column) => {
+    if (column === "currency") return columns.includes("currency") ? quoteIdent("currency") : "'CNY'";
+    if (columns.includes(column)) return quoteIdent(column);
+    return "NULL";
+  });
+  const quotedColumns = targetColumns.map((column) => quoteIdent(column)).join(", ");
+  db.exec(
+    "INSERT INTO " + quoteIdent("BillOverride") + " (" + quotedColumns + ") " +
+      "SELECT " + selectParts.join(", ") + " FROM " + quoteIdent("BillOverride__currency_fix"),
+  );
+  db.exec("DROP TABLE " + quoteIdent("BillOverride__currency_fix"));
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS " + quoteIdent("BillOverride_accountId_statementMonth_currency_key") + " ON " + quoteIdent("BillOverride") + "(" + quoteIdent("accountId") + ", " + quoteIdent("statementMonth") + ", " + quoteIdent("currency") + ")");
+  db.exec("CREATE INDEX IF NOT EXISTS " + quoteIdent("BillOverride_accountId_idx") + " ON " + quoteIdent("BillOverride") + "(" + quoteIdent("accountId") + ")");
+  db.exec("CREATE INDEX IF NOT EXISTS " + quoteIdent("BillOverride_statementMonth_idx") + " ON " + quoteIdent("BillOverride") + "(" + quoteIdent("statementMonth") + ")");
 }
 
 function rebuildReimbursementItemsNullableSources(db) {

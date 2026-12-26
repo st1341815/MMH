@@ -74,7 +74,6 @@ import { hasCompletedDetailCacheForScope } from "@/lib/client/detail-all-store";
 import { ALL_CASH_DETAIL_SCOPE_ID } from "@/lib/all-cash-entries";
 import { FIXED_ASSET_TYPES } from "@/lib/fixed-asset";
 import { LOAN_TYPES, type LoanTypeValue } from "@/lib/loan-type";
-import { dispatchFirstUseGuideOpen } from "@/lib/client/onboardingGuide";
 import { getDesktopBridge } from "@/lib/client/desktop-bridge";
 
 type AccountItem = {
@@ -268,6 +267,9 @@ function accountItemMatchesFilter(item: AccountItem, query: string) {
 /**
  * 把多币种子账户挂到父账户的 `subAccounts` 上（父账户行保持原位）。
  * 父账户不存在时（父账户被筛掉/停用）子账户仍然平铺，不会被吞掉。
+ * 例外：信用卡的多币种子户（如 万事达金 · CNY / · USD）不进侧边栏——
+ * 侧边栏维持历史「一卡一行」逻辑，父卡余额已按子户折算汇总（2026-12-22 用户裁定）；
+ * 币种子户的明细在账单视图的展开行里呈现，不在这里重复占行。
  */
 function nestCurrencyChildAccounts(items: AccountItem[]): AccountItem[] {
   if (!items.some((item) => item.parentId)) return items;
@@ -275,16 +277,21 @@ function nestCurrencyChildAccounts(items: AccountItem[]): AccountItem[] {
   for (const item of items) {
     if (item.id) byId.set(item.id, item);
   }
+  const isHiddenCurrencyChild = (item: AccountItem) =>
+    !!(item.parentId && byId.get(item.parentId)?.kind === "bank_credit");
+  // 信用卡的币种子户整体隐藏：不是折叠，是彻底不显示。
+  const keptItems = items.filter((item) => !isHiddenCurrencyChild(item));
+  if (keptItems.length === items.length) return items;
   const childrenByParentId = new Map<string, AccountItem[]>();
-  for (const item of items) {
+  for (const item of keptItems) {
     const parentId = item.parentId ?? "";
     if (!parentId || !byId.has(parentId)) continue;
     const list = childrenByParentId.get(parentId) ?? [];
     list.push(item);
     childrenByParentId.set(parentId, list);
   }
-  if (childrenByParentId.size === 0) return items;
-  return items
+  if (childrenByParentId.size === 0) return keptItems;
+  return keptItems
     .filter((item) => !(item.parentId && byId.has(item.parentId)))
     .map((item) => {
       const subAccounts = item.id ? childrenByParentId.get(item.id) : undefined;
@@ -1151,6 +1158,8 @@ export function SidebarClient({
   const collapseCreditBillGroups = useCallback((list: AccountItem[]): AccountItem[] => {
     if (!mergeConsolidatedCreditCards || accountFilterQuery) return list;
     const membersByGroup = new Map<string, AccountItem[]>();
+    // 多币种父卡（聚合账户）也是合并账单成员：币种子户已在侧边栏隐藏，
+    // 父卡是组内唯一代表行，折叠口径与普通卡一致（2026-12-22 用户裁定）。
     for (const item of list) {
       if (item.kind !== "bank_credit" || !item.creditBillGroupKey) continue;
       const members = membersByGroup.get(item.creditBillGroupKey) ?? [];
@@ -1786,14 +1795,9 @@ export function SidebarClient({
             </Link>
           ) : null}
           {!hideFirstUseGuide ? (
-            <button
-              type="button"
-              onClick={dispatchFirstUseGuideOpen}
-              className={collapsedNavCls(false)}
-              {...hintProps("sidebar:collapsed-guide", t("nav.firstUseGuide"))}
-            >
+            <Link href="/guide" className={collapsedNavCls(pathname.startsWith("/guide"))} {...hintProps("sidebar:collapsed-guide", t("nav.firstUseGuide"))}>
               <Compass size={18} />
-            </button>
+            </Link>
           ) : null}
           <Link href="/accounts" className={collapsedNavCls(pathname.startsWith("/accounts") || (pathname === "/" && selectedView !== "allcash" && !isRootInvestmentView))} {...hintProps("sidebar:collapsed-accounts", t("nav.accounts"))}>
             <Landmark size={18} />
@@ -1911,14 +1915,10 @@ export function SidebarClient({
               </Link>
             ) : null}
             {!hideFirstUseGuide ? (
-              <button
-                type="button"
-                onClick={dispatchFirstUseGuideOpen}
-                className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-600 transition-all duration-200 hover:bg-white hover:text-slate-900"
-              >
+              <Link href="/guide" className={navItemCls("/guide")}>
                 <Compass size={18} />
                 <span className="font-medium">{t("nav.firstUseGuide")}</span>
-              </button>
+              </Link>
             ) : null}
           </nav>
         </div>

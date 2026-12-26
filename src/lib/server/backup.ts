@@ -19,6 +19,7 @@ import {
   ensureBuiltinLoanCategories,
 } from "@/lib/server/loan-category";
 import { normalizeRestoreIdentity } from "@/lib/server/restore-identity";
+import { defaultAllowForeignCurrency, supportsMultiCurrencyHierarchy } from "@/lib/account-kind-utils";
 import {
   BACKUP_PAYLOAD_ENCODING,
   decodeBackupPayloadJson,
@@ -4056,6 +4057,14 @@ async function restoreSingleHouseholdBackup(
           balanceRecomputedAt:
             item.balanceRecomputedAt == null ? null : new Date(String(item.balanceRecomputedAt)),
           currency: item.currency == null ? "CNY" : String(item.currency),
+          // 2026-12-22 多币种开关泛化：旧备份没有该列时按账户类型给默认值；
+          // 非多币种账户一律视为关闭，避免历史默认 true 被误判为多币种。
+          // 历史多币种父/子账户（isAggregate 或 parentId）保留开启，与迁移口径一致。
+          allowForeignCurrency: item.allowForeignCurrency == null
+            ? defaultAllowForeignCurrency(String(item.kind ?? "other"))
+              || (supportsMultiCurrencyHierarchy(String(item.kind ?? "other"))
+                && (Boolean(item.isAggregate) || Boolean(item.parentId)))
+            : supportsMultiCurrencyHierarchy(String(item.kind ?? "other")) && Boolean(item.allowForeignCurrency),
           isActive: item.isActive == null ? true : Boolean(item.isActive),
           isPlaceholder: item.isPlaceholder == null ? false : Boolean(item.isPlaceholder),
           // 多币种父账户（2026-10-18）：parentId 是自引用外键，父行可能排在子行
@@ -4188,7 +4197,13 @@ async function restoreSingleHouseholdBackup(
             id: String(item.id),
             accountId: String(item.accountId),
             statementMonth: String(item.statementMonth ?? ""),
+            currency: item.currency == null || String(item.currency).trim() === "" ? "CNY" : String(item.currency).trim().toUpperCase(),
             amount: item.amount == null ? "0" : String(item.amount),
+            previousBalance: item.previousBalance == null ? null : String(item.previousBalance),
+            paidAmount: item.paidAmount == null ? null : String(item.paidAmount),
+            newCharges: item.newCharges == null ? null : String(item.newCharges),
+            adjustments: item.adjustments == null ? null : String(item.adjustments),
+            interest: item.interest == null ? null : String(item.interest),
             note: item.note == null ? null : String(item.note),
             createdAt: item.createdAt ? new Date(String(item.createdAt)) : new Date(),
             updatedAt: item.updatedAt ? new Date(String(item.updatedAt)) : new Date(),

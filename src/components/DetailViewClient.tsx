@@ -60,7 +60,7 @@ import { parseImportAccountId } from "@/lib/account-import-match";
 import { accountNumberTail, formatAccountTableLabel, formatAccountTableTitle } from "@/lib/account-display";
 import { systemCategoryLabel } from "@/lib/system-category-labels";
 import { repoCategoryLabel } from "@/lib/bond-entry-display";
-import { APP_PREFS_EVENT, getDateDisplayFormatPreference, getDetailDateBackgroundPreference, getTimeZonePreference, type DateDisplayFormat } from "@/lib/client/appPreferences";
+import { APP_PREFS_EVENT, getDateDisplayFormatPreference, getDetailDateBackgroundPreference, getDetailSelectOnRowClickPreference, getTimeZonePreference, type DateDisplayFormat } from "@/lib/client/appPreferences";
 import { readAccountDisplaySettings } from "@/lib/client/account-display-settings";
 import { cashLedgerFlowAccountId, isAllCashDetailScope } from "@/lib/all-cash-entries";
 import { signedCreditBillAmountFromCardSide } from "@/lib/credit/billing";
@@ -307,6 +307,7 @@ export type DetailEntry = {
   toAccountId: string | null;
   toAccountName: string | null;
   toAccountKind?: string | null;
+  toAccountCurrency?: string | null;
   toAccountLiabilityDirection?: string | null;
   toAccountIsSettlementAccount?: boolean | null;
   toAccountInstitutionName?: string | null;
@@ -558,6 +559,7 @@ function buildBasicEntryEditPayload(entry: DetailEntry, currentAccountId?: strin
     originalCurrency: entry.originalCurrency ?? null,
     originalAmount: entry.originalAmount != null ? toNumber(entry.originalAmount) : null,
     voucherAmount: entry.voucherAmount != null ? toNumber(entry.voucherAmount) : null,
+    fundArrivalAmount: entry.fundArrivalAmount != null ? toNumber(entry.fundArrivalAmount) : null,
     installmentPlan: entry.installmentPlan ?? null,
     locationId: entry.locationId ?? undefined,
     locationName: entry.locationName ?? undefined,
@@ -565,6 +567,9 @@ function buildBasicEntryEditPayload(entry: DetailEntry, currentAccountId?: strin
     fromAccountName: entry.type === "transfer" ? entry.accountName ?? undefined : undefined,
     toAccountId: entry.toAccountId ?? undefined,
     toAccountName: entry.toAccountName ?? undefined,
+    // 转入卡侧的入账币种：目标子户 meta 不在下拉里时，弹窗靠它判「跨币种」，
+    // 避免入账金额被误判同币种而只读（2026-12-21 报障）。
+    arrivalCurrency: entry.toAccountCurrency ?? null,
     tagIds: entry.entryTags?.map((item) => item.tagId) ?? [],
     currency: entry.currency ?? null,
     tags: entry.entryTags?.map((item) => ({
@@ -602,6 +607,9 @@ type DetailAccountOption = {
   liabilityDirection?: string | null;
   numberMasked?: string | null;
   isSettlementAccount?: boolean | null;
+  /** 多币种信用卡父卡判定：子户显示要归并到父卡（与表单下拉同口径）。 */
+  isAggregate?: boolean | null;
+  accountParentId?: string | null;
 };
 
 /* Helpers */
@@ -1105,11 +1113,13 @@ export function DetailViewClient({
   }, [storageKey, accountId]);
   const [dateDisplayFormat, setDateDisplayFormat] = useState<DateDisplayFormat>("yyyy-mm-dd");
   const [detailDateBackground, setDetailDateBackground] = useState(false);
+  const [detailSelectOnRowClick, setDetailSelectOnRowClick] = useState(true);
 
   useEffect(() => {
     const syncDisplayPreferences = () => {
       setDateDisplayFormat(getDateDisplayFormatPreference());
       setDetailDateBackground(getDetailDateBackgroundPreference());
+      setDetailSelectOnRowClick(getDetailSelectOnRowClickPreference());
     };
     syncDisplayPreferences();
     window.addEventListener(APP_PREFS_EVENT, syncDisplayPreferences);
@@ -1121,6 +1131,28 @@ export function DetailViewClient({
   const accountOptionById = useMemo(
     () => new Map(accountOptions.map((option) => [option.id, option])),
     [accountOptions],
+  );
+  // 多币种信用卡的币种子户在明细里按父卡显示（2026-12-23 用户报障：20260304 那笔
+  // 9840→2615 的对手账户显示「万事达金 · USD」）。记账表单的下拉早已只显示父卡
+  // （normalizeCreditCardTargetId），明细必须同一套口径，否则同一张卡两个名字。
+  const creditCardParentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const option of accountOptions) {
+      if (option.kind === "bank_credit" && option.isAggregate === true) ids.add(option.id);
+    }
+    return ids;
+  }, [accountOptions]);
+  const resolveCreditCardParentDisplay = useCallback(
+    (id?: string | null): { id: string; option?: DetailAccountOption } | null => {
+      const raw = String(id ?? "").trim();
+      if (!raw) return null;
+      const meta = accountOptionById.get(raw);
+      if (!meta || meta.kind !== "bank_credit") return null;
+      const parentId = String(meta.accountParentId ?? "").trim();
+      if (!parentId || !creditCardParentIds.has(parentId)) return null;
+      return { id: parentId, option: accountOptionById.get(parentId) };
+    },
+    [accountOptionById, creditCardParentIds],
   );
   // 账户 → 业务产品类型。必须同时看 `kind`：新式存款账户是
   // `kind="deposit"` + `investProductType=NULL`，只看 investProductType
@@ -1181,6 +1213,12 @@ export function DetailViewClient({
   const accountDisplayFallback = useCallback((accountId?: string | null, fallback?: string | null) => {
     const byId = accountId ? accountOptionById.get(accountId) : undefined;
     if (byId) {
+      // 信用卡币种子户按父卡显示（与记账表单下拉同口径）。
+      const parentDisplay = resolveCreditCardParentDisplay(accountId);
+      if (parentDisplay?.option) {
+        const parentLabel = formatAccountTableLabel(parentDisplay.option, "", readAccountDisplaySettings());
+        return { label: parentLabel, title: formatAccountTableTitle(parentDisplay.option, parentLabel, readAccountDisplaySettings()) };
+      }
       const label = formatAccountTableLabel(byId, "", readAccountDisplaySettings());
       return { label, title: formatAccountTableTitle(byId, label, readAccountDisplaySettings()) };
     }
@@ -1190,11 +1228,16 @@ export function DetailViewClient({
     const directId = encodedId || (/^cm[a-z0-9]{8,}$/i.test(raw) ? raw : "");
     const byFallbackId = directId ? accountOptionById.get(directId) : undefined;
     if (byFallbackId) {
+      const parentDisplay = resolveCreditCardParentDisplay(directId);
+      if (parentDisplay?.option) {
+        const parentLabel = formatAccountTableLabel(parentDisplay.option, "", readAccountDisplaySettings());
+        return { label: parentLabel, title: formatAccountTableTitle(parentDisplay.option, parentLabel, readAccountDisplaySettings()) };
+      }
       const label = formatAccountTableLabel(byFallbackId, "", readAccountDisplaySettings());
       return { label, title: formatAccountTableTitle(byFallbackId, label, readAccountDisplaySettings()) };
     }
     return { label: raw, title: raw };
-  }, [accountOptionById]);
+  }, [accountOptionById, resolveCreditCardParentDisplay]);
   const accountColumnScopeIds = useMemo(
     () => new Set((reorderAccountIds?.length ? reorderAccountIds : (isAllCashDetailScope(accountId) ? [] : [accountId])).filter(Boolean)),
     [accountId, reorderAccountIds],
@@ -2278,6 +2321,11 @@ export function DetailViewClient({
         const amount = detailFlowAmountOf(e);
         return amount > 0 ? amount : null;
       },
+      // 公式引用口径：另一侧按 0 参与计算，`{流入}+{流出}` 才能在混合方向的批次里逐行求值。
+      referenceNumber: (e) => {
+        const amount = detailFlowAmountOf(e);
+        return amount > 0 ? amount : 0;
+      },
       sortValue: (e) => {
         const amount = detailFlowAmountOf(e);
         return amount > 0 ? amount : null;
@@ -2311,6 +2359,11 @@ export function DetailViewClient({
       filterNumber: (e) => {
         const amount = detailFlowAmountOf(e);
         return amount < 0 ? -amount : null;
+      },
+      // 公式引用口径：另一侧按 0 参与计算，`{流入}+{流出}` 才能在混合方向的批次里逐行求值。
+      referenceNumber: (e) => {
+        const amount = detailFlowAmountOf(e);
+        return amount < 0 ? -amount : 0;
       },
       sortValue: (e) => {
         const amount = detailFlowAmountOf(e);
@@ -2512,6 +2565,7 @@ export function DetailViewClient({
       hideable: true,
       defaultHidden: false,
       filterNumber: (e) => e.realizedProfit ?? null,
+      referenceNumber: (e) => e.realizedProfit ?? 0,
       sortValue: (e) => e.realizedProfit ?? null,
       render: (e: DetailEntry) => {
         // 报表下钻用折算后的本位币收益，与左侧合计同口径。
@@ -2637,7 +2691,7 @@ export function DetailViewClient({
 
   const customToolbarLeft = toolbarMode === "custom" ? (
     <div className="flex min-w-0 items-center gap-2">
-      {selectedCount > 0 ? <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} /> : null}
+      {selectedCount > 0 ? <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} referenceColumns={columns} referenceRows={entries} getRowId={(entry) => entry.id} /> : null}
       {selectedCount > 0 ? <BasicDetailBatchDeleteButton /> : null}
       {selectedCount > 0 && reconcileEnabled ? <BasicDetailBatchReconcileButton contextAccountId={reconcileAccountId} /> : null}
       {/* The reimbursement entry works both ways: with rows picked it pre-seeds the
@@ -2981,7 +3035,7 @@ export function DetailViewClient({
       minTableWidth={1160}
       emptyText={resolvedEmptyText}
       selectable
-      selectOnRowClick
+      selectOnRowClick={detailSelectOnRowClick}
       selectAllScope="renderedRows"
       selectedKeys={selectedIds}
       onSelectionChange={setSelection}
@@ -3076,7 +3130,7 @@ export function DetailViewClient({
       stickyRowActions={stickyRowActions}
       batchActionSlot={toolbarMode === "default" ? (
         <>
-          <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} />
+          <BasicDetailBatchReplaceButton fields={batchReplaceFields} accountOptions={resolvedBatchReplaceAccountOptions} categoryOptions={categoryOptions} tagOptions={tagOptions} categoryTypes={selectedCategoryTypes} contextAccountId={accountId} contextAccountIds={accountColumnScopeIdList} viewAccountSides={batchViewAccountSides} viewAmounts={batchViewAmounts} referenceColumns={columns} referenceRows={entries} getRowId={(entry) => entry.id} />
           <BasicDetailBatchDeleteButton />
           {reconcileEnabled ? <BasicDetailBatchReconcileButton contextAccountId={reconcileAccountId} /> : null}
           {batchExtraActions?.(entries)}

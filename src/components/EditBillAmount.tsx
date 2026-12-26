@@ -3,24 +3,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Unlock } from "lucide-react";
 
-import { formatMoneyYuan as formatMoney, roundDisplayNumber } from "@/lib/format";
+import { formatCurrencyMoney, formatMoneyYuan as formatMoney, roundDisplayNumber } from "@/lib/format";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { useI18n } from "@/lib/i18n";
 
 export default function EditBillAmount({
   accountId,
   statementMonth,
+  currency = "CNY",
   currentAmount,
   hasOverride,
   displayMultiplier = 1,
   postOverrideAdjustment = 0,
+  italic = false,
 }: {
   accountId: string;
   statementMonth: string;
+  /** 账单币种：默认人民币；外币账单传 USD 等，只影响覆盖记录的读写键。 */
+  currency?: string;
   currentAmount: number;
   hasOverride: boolean;
   displayMultiplier?: 1 | -1;
   postOverrideAdjustment?: number;
+  /** 单币种账单行用斜体区分。 */
+  italic?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [committedAmount, setCommittedAmount] = useState(currentAmount);
@@ -67,18 +73,20 @@ export default function EditBillAmount({
       const detail = (event as CustomEvent<{
         accountId?: string;
         statementMonth?: string;
+        currency?: string;
         amount?: number | null;
         hasOverride?: boolean;
       }>).detail;
       if (!detail?.accountId || !detail?.statementMonth) return;
       if (detail.accountId !== accountId || detail.statementMonth !== statementMonth) return;
+      if ((detail.currency ?? "CNY").toUpperCase() !== currency.toUpperCase()) return;
       if (typeof detail.amount === "number") setCommittedAmount(detail.amount);
       if (typeof detail.hasOverride === "boolean") setLocalHasOverride(detail.hasOverride);
     }
 
     window.addEventListener("mmh:bill-override:changed", handleBillOverrideChanged as EventListener);
     return () => window.removeEventListener("mmh:bill-override:changed", handleBillOverrideChanged as EventListener);
-  }, [accountId, statementMonth]);
+  }, [accountId, currency, statementMonth]);
 
   const startEdit = useCallback(() => {
     if (savingRef.current) return;
@@ -99,15 +107,14 @@ export default function EditBillAmount({
   /**
    * 解析输入框里的数字，返回「绝对值 + 用户显式写的符号」。
    *
-   * 符号不能在这里替用户猜：账单金额显示为负数（流出），但溢缴/多还的账单显示为正数。
-   * 早先「没写符号一律当流出（-abs）」的规则会把正数显示的那几期在失焦时翻成欠款，
-   * 用户什么都没改却生成了 override（账单被锁）。现在只有显式写 + / - 才改符号，
-   * 否则沿用这一格原来的符号。
+   * 账单金额格显示的是带符号金额（欠款为负、溢缴为正）。用户输入的数字按字面
+   * 正负生效：写 "-627.60" 是负、写 "627.60" 或 "+627.60" 是正。不能「没写符号
+   * 就沿用原符号」——那样把 "-627.60" 改成 "627.60" 会被当成原样未改，永远锁不成
+   * 正数。只点一下/失焦但没改数字的情况由 commit 里的「与原值相同就不保存」兜住。
    */
   const parseDisplayInput = useCallback((raw: string) => {
     const trimmed = raw.trim().replace(/[,，\s¥￥]/g, "");
     if (!trimmed) return null;
-    const explicitPositive = trimmed.startsWith("+");
     const explicitNegative = trimmed.startsWith("-");
     const numericPart = trimmed.replace(/^[+-]/, "");
     if (!numericPart) return null;
@@ -115,8 +122,8 @@ export default function EditBillAmount({
     if (!Number.isFinite(parsed)) return null;
     return {
       abs: Math.abs(parsed),
-      // 0 = 没写符号
-      sign: explicitPositive ? 1 : explicitNegative ? -1 : 0,
+      // 0 = 没写符号（按正数）
+      sign: explicitNegative ? -1 : 1,
     };
   }, []);
 
@@ -136,7 +143,7 @@ export default function EditBillAmount({
       const res = await fetch("/api/v1/bill/override", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId, statementMonth, amount: amount + postOverrideAdjustment }),
+        body: JSON.stringify({ accountId, statementMonth, currency, amount: amount + postOverrideAdjustment }),
       });
       const data = await res.json();
       if (data.ok) {
@@ -147,6 +154,7 @@ export default function EditBillAmount({
             detail: {
               accountId,
               statementMonth,
+              currency,
               amount,
               hasOverride: true,
             },
@@ -164,7 +172,7 @@ export default function EditBillAmount({
     skipBlurCommitRef.current = false;
     setSaving(false);
     focusInput();
-  }, [accountId, focusInput, postOverrideAdjustment, statementMonth, t]);
+  }, [accountId, currency, focusInput, postOverrideAdjustment, statementMonth, t]);
 
   const commit = useCallback(async () => {
     if (savingRef.current) return;
@@ -175,9 +183,7 @@ export default function EditBillAmount({
       return;
     }
     const startDisplay = editStartDisplayRef.current;
-    // 没写符号时沿用进编辑时这一格的正负：正常账单是负（流出），溢缴/多还是正。
-    const sign = parsed.sign !== 0 ? parsed.sign : startDisplay > 0 ? 1 : -1;
-    const nextDisplay = roundDisplayNumber(sign * parsed.abs, 2);
+    const nextDisplay = roundDisplayNumber(parsed.sign * parsed.abs, 2);
     // 数字没变（含只点了一下、或只是把显示值原样敲回来）就什么都不做：
     // 不写 override、不锁账单、也不把后台刷新改过的值当成用户输入。
     if (Math.abs(nextDisplay - displayAmount) < 0.005 || Math.abs(nextDisplay - startDisplay) < 0.005) {
@@ -208,21 +214,21 @@ export default function EditBillAmount({
     if (!accountId || !statementMonth) return;
     setSaving(true);
     try {
-      await fetch(`/api/v1/bill/override?accountId=${accountId}&statementMonth=${statementMonth}`, { method: "DELETE" });
+      await fetch(`/api/v1/bill/override?accountId=${accountId}&statementMonth=${statementMonth}&currency=${encodeURIComponent(currency)}`, { method: "DELETE" });
       await new Promise((resolve) => setTimeout(resolve, 60));
       dispatchFinanceDataChanged({ reason: "bill-override-reset", accountIds: [accountId], statementMonth, balanceChanged: true });
     } catch {
       // ignore
     }
     setSaving(false);
-  }, [accountId, statementMonth]);
+  }, [accountId, currency, statementMonth]);
 
-  const amountText = formatMoney(displayAmount);
+  const amountText = currency.toUpperCase() === "CNY" ? formatMoney(displayAmount) : formatCurrencyMoney(displayAmount, currency);
 
   return (
     <span
       className={[
-        "relative -mx-3 flex w-full items-center justify-end gap-1 px-3 tabular-nums transition-colors",
+        "relative -mx-3 flex w-full items-center justify-end px-3 tabular-nums transition-colors",
         editing ? "bg-blue-100" : "cursor-pointer hover:bg-slate-50",
       ].join(" ")}
       data-edit-bill-active={editing ? "true" : undefined}
@@ -238,7 +244,7 @@ export default function EditBillAmount({
     >
       {/* 输入框绝对定位覆盖文字；不画自己的边框，编辑态只用这一格的背景色区分 */}
       <span className="relative inline-flex min-w-[4.5rem] items-center justify-end">
-        <span className={editing ? "text-transparent" : "hover:text-blue-600"} data-edit-bill-amount={statementMonth}>
+        <span className={[editing ? "text-transparent" : "hover:text-blue-600", italic ? "italic" : ""].filter(Boolean).join(" ")} data-edit-bill-amount={statementMonth}>
           {amountText}
         </span>
         {editing ? (
@@ -250,8 +256,9 @@ export default function EditBillAmount({
             title={errMsg || t("editBill.editHint")}
             className={[
               "absolute inset-0 w-full bg-transparent text-right tabular-nums caret-blue-700 outline-none",
+              italic ? "italic" : "",
               errMsg ? "text-red-600" : "",
-            ].join(" ")}
+            ].filter(Boolean).join(" ")}
             value={val}
             onChange={(event) => {
               setVal(event.target.value);
@@ -277,8 +284,9 @@ export default function EditBillAmount({
         ) : null}
       </span>
       {localHasOverride ? (
+        // 绝对定位在右侧 padding 区，不参与 flex 布局，避免覆盖后金额左移、破坏右对齐。
         <Unlock
-          className={`h-3.5 w-3.5 shrink-0 ${editing ? "invisible" : "cursor-pointer text-orange-400 hover:text-orange-600"}`}
+          className={`absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 ${editing ? "invisible" : "cursor-pointer text-orange-400 hover:text-orange-600"}`}
           onClick={(event) => {
             if (editing) return;
             event.stopPropagation();

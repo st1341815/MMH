@@ -40,14 +40,37 @@ function isFundCashAccountKind(kind: string | null | undefined): kind is FundCas
 }
 
 /**
- * 多币种父/子层级只允许资金账户：现金、借记卡、电子钱包（信用卡不参与，
- * 2026-12-18 用户裁定「信用卡不需要父账户功能」）。
+ * 多币种父/子层级允许资金账户与信用卡：现金、借记卡、电子钱包、信用卡
+ * （2026-12-21 用户裁定：信用卡可以勾选「多币种信用卡」，首次非本币消费/转入时懒升级）。
  * 存款、投资/基金/股票持仓、固定资产、贷款、往来款、保险都不允许挂上级或不设上级。
  */
-const MULTI_CURRENCY_HIERARCHY_KINDS = ["cash", "bank_debit", "ewallet"] as const;
+const MULTI_CURRENCY_HIERARCHY_KINDS = ["cash", "bank_debit", "ewallet", "bank_credit"] as const;
 
 export function supportsMultiCurrencyHierarchy(kind: string | null | undefined): boolean {
   return (MULTI_CURRENCY_HIERARCHY_KINDS as readonly string[]).includes(String(kind ?? ""));
+}
+
+/**
+ * 账户设置页面里手动设置「上级账户 / 多币种父账户」的候选范围。
+ * 2026-12-22 用户裁定取消父账户这种手动设置，UI 不再提供入口；保留导出只为兼容旧调用点。
+ */
+export function supportsManualMultiCurrencyHierarchy(kind: string | null | undefined): boolean {
+  const normalized = String(kind ?? "");
+  return normalized !== "bank_credit" && supportsMultiCurrencyHierarchy(normalized);
+}
+
+/**
+ * 默认开启多币种的账户类型（2026-12-22 用户裁定）：
+ * 只有现金账户（cash）和信用卡（bank_credit）默认全币种，其他账户默认本币。
+ */
+export function defaultsToMultiCurrency(kind: string | null | undefined): boolean {
+  const normalized = String(kind ?? "");
+  return normalized === "cash" || normalized === "bank_credit";
+}
+
+/** 新建账户时未显式传 allowForeignCurrency 的默认值。 */
+export function defaultAllowForeignCurrency(kind: string | null | undefined): boolean {
+  return supportsMultiCurrencyHierarchy(kind) && defaultsToMultiCurrency(kind);
 }
 
 export function canChangeAccountKindWithRecords(
@@ -283,11 +306,26 @@ export function isAdvanceFundingAccount(account: AccountKindLike | null | undefi
  */
 export function isTransferDropdownAccount(account: AccountKindLike | null | undefined) {
   if (!account) return false;
-  // 转账的转出/转入都必须是可记账账户，父账户只能通过它的币种子账户参与。
+  // 落账账户不能是聚合父账户；多币种信用卡的父卡只在转账/还款下拉里作「一张卡」的代表
+  // （见 isCreditCardAggregateAccount），由服务端按交易货币解析到币种子户落账。
   if (account.isAggregate === true) return false;
   // 保险账户只走保险专用记账窗口，不参与普通转账。
   if (account.kind === "insurance") return false;
   return !isPureInvestmentAccount(account);
+}
+
+/** 多币种信用卡的聚合父卡：侧边栏/账单视图都按「一张卡」呈现。 */
+export function isCreditCardAggregateAccount(account: AccountKindLike | null | undefined): boolean {
+  return Boolean(account && account.kind === "bank_credit" && account.isAggregate === true);
+}
+
+/**
+ * 转账/还款下拉的账户来源（2026-12-23 用户裁定：多币种信用卡维持「一卡一行」）：
+ * 在 isTransferDropdownAccount 的基础上放行多币种信用卡父卡；它的币种子户仍在来源里，
+ * 由表单按「转入/还款目标」隐藏子户、只显示父卡（交易货币再选币种）。
+ */
+export function isTransferOptionSourceAccount(account: AccountKindLike | null | undefined) {
+  return isTransferDropdownAccount(account) || isCreditCardAggregateAccount(account);
 }
 
 

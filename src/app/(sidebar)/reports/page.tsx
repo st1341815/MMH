@@ -1395,6 +1395,7 @@ export default async function ReportsPage({
             incomeCategories={incomeCategories}
             tags={editTags}
             nestedFieldData={nestedFieldData}
+            baseCurrency={baseCurrency}
           />
         </div>
       </div>

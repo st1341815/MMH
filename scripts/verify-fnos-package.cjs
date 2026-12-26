@@ -396,8 +396,8 @@ expect(
   "fnOS external-node must accept Node.js >= 22 (matching select_node_bin's minimum), not just exactly 22, or MMH_NODE_BIN pointing at Node 24 breaks startup.",
 );
 expect(
-  /\/usr\/local\/bin\/node;\s*do/.test(buildScript),
-  "fnOS resolve_node_bin must try the App Center nodejs_v22 dependency before /usr/local/bin/node, otherwise external-node picks a user-installed Node that may not match the bundled better-sqlite3.",
+  /\/usr\/local\/bin\/node \\\n\s*\/var\/apps\/nodejs_v22\/bin\/node/.test(buildScript),
+  "fnOS resolve_node_bin must prefer the device's own Node.js (/usr/local/bin/node, e.g. a user-installed Node 24) with the App Center nodejs_v22 dependency as fallback (select_node_bin still enforces major >= MMH_MIN_NODE_MAJOR on every candidate), so MMH does not force an extra Node 22 runtime when a newer one is already present.",
 );
 expect(/mmhReleaseNotes/.test(buildScript), "fnOS package build must copy release notes into the runtime package.json.");
 expect(
@@ -784,7 +784,7 @@ if (fs.existsSync(stageDir)) {
   expect(new RegExp(`platform\\s*=\\s*${verifyTarget.manifestPlatform}`).test(stageManifest), `fnOS ${verifyTarget.id} stage manifest must declare platform=${verifyTarget.manifestPlatform}.`);
   expect(new RegExp(`^service_port=${fnosDefaultPort}$`, "m").test(stageManifest), `fnOS ${verifyTarget.id} stage manifest must declare service_port=${fnosDefaultPort}.`);
   expect(/^checkport=true$/m.test(stageManifest), `fnOS ${verifyTarget.id} stage manifest must enable service-port checking.`);
-  expect(/^os_min_version=0\.9\.0$/m.test(stageManifest), `fnOS ${verifyTarget.id} stage manifest must require fnOS 0.9.0 or newer.`);
+  expect(/^os_min_version=1\.1\.3100$/m.test(stageManifest), `fnOS ${verifyTarget.id} stage manifest must require fnOS 1.1.3100 or newer (unified gateway requirement).`);
   assertManifestChangelogReadable(stageManifest, `fnOS ${verifyTarget.id} stage`);
   expect(/"defaults"/.test(stagePrivilege) && /"run-as"\s*:\s*"package"/.test(stagePrivilege), `fnOS ${verifyTarget.id} stage privilege must run lifecycle callbacks as the package user.`);
   expect(/"username"\s*:\s*"mmh"/.test(stagePrivilege) && /"groupname"\s*:\s*"mmh"/.test(stagePrivilege), `fnOS ${verifyTarget.id} stage privilege must still declare the mmh package user and group.`);
@@ -927,7 +927,7 @@ if (process.env.FNOS_VERIFY_BUILT_FPK === "1") {
   expect(new RegExp(`^arch\\s*=\\s*${verifyTarget.manifestArch}$`, "m").test(manifest), `Built fnOS .fpk manifest must declare arch=${verifyTarget.manifestArch}.`);
   expect(new RegExp(`^service_port\\s*=\\s*${fnosDefaultPort}$`, "m").test(manifest), `Built fnOS .fpk manifest must declare service_port=${fnosDefaultPort}.`);
   expect(/^checkport\s*=\s*true$/m.test(manifest), "Built fnOS .fpk manifest must enable service-port checking.");
-  expect(/^os_min_version\s*=\s*0\.9\.0$/m.test(manifest), "Built fnOS .fpk manifest must require fnOS 0.9.0 or newer.");
+  expect(/^os_min_version\s*=\s*1\.1\.3100$/m.test(manifest), "Built fnOS .fpk manifest must require fnOS 1.1.3100 or newer (unified gateway requirement).");
   assertManifestChangelogReadable(manifest, "Built fnOS .fpk");
   expect(/"defaults"/.test(privilege) && /"run-as"\s*:\s*"package"/.test(privilege), "Built fnOS .fpk config/privilege must run lifecycle callbacks as the package user.");
   expect(!tarHasEntryOrChild(builtFpk, "wizard/install"), "Built fnOS .fpk must not include wizard/install; the FN soft-store client parses it and would block silent updates on user input.");

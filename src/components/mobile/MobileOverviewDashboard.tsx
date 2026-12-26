@@ -1,10 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import dynamic from "next/dynamic";
 import { useState } from "react";
 import {
-  BarChart3,
   ChevronRight,
   CreditCard,
   Eye,
@@ -13,15 +11,10 @@ import {
 } from "lucide-react";
 
 import type { OverviewDashboardProps } from "@/components/OverviewDashboard";
+import { OverviewCashFlowAssetPanel } from "@/components/OverviewCashFlowAssetPanel";
 import { formatMoneyYuan, formatPercent } from "@/lib/format";
 import { pnlClassFromRedUp } from "@/lib/client/colors";
 import { useI18n } from "@/lib/i18n";
-
-// 同 OverviewDashboard：手机首屏不背 recharts，图表在客户端按需加载。
-const MonthlyCashFlowChart = dynamic(
-  () => import("@/components/MonthlyCashFlowChart").then((m) => m.MonthlyCashFlowChart),
-  { ssr: false, loading: () => <div style={{ height: 180 }} aria-hidden /> },
-);
 
 function daysUntil(dateText: string | null | undefined) {
   if (!dateText) return null;
@@ -64,6 +57,8 @@ export function MobileOverviewDashboard({
   monthIncome,
   monthExpense,
   monthlyCashFlow = [],
+  assetLevels,
+  investPnLRows,
   creditAccountList,
   topPositions = [],
   investmentAccountCount,
@@ -98,10 +93,12 @@ export function MobileOverviewDashboard({
   const netLiabilities = totals.liabilities - totals.loanReceivable;
   const netLiabilityLabel = netLiabilities >= 0 ? t("overview.netLiability") : t("overview.netCredit");
   const netLiabilityAmount = Math.abs(netLiabilities);
-  const creditUsed = creditAccountList.reduce((sum, account) => sum + Math.max(0, account.convertedBalance ?? account.balance), 0);
-  const creditAvailable = creditAccountList.reduce((sum, account) => sum + Math.max(0, account.availableLimit), 0);
-  const creditBill = creditAccountList.reduce((sum, account) => sum + Math.max(0, account.convertedCurrentBill ?? account.currentBill), 0);
-  const creditCardsWithBills = creditAccountList
+  // 多币种子户已由父卡行汇总代表，合计与列表都只统计根账户，避免双计。
+  const creditRootAccounts = creditAccountList.filter((account) => !account.parentId);
+  const creditUsed = creditRootAccounts.reduce((sum, account) => sum + Math.max(0, account.convertedBalance ?? account.balance), 0);
+  const creditAvailable = creditRootAccounts.reduce((sum, account) => sum + Math.max(0, account.availableLimit), 0);
+  const creditBill = creditRootAccounts.reduce((sum, account) => sum + Math.max(0, account.convertedCurrentBill ?? account.currentBill), 0);
+  const creditCardsWithBills = creditRootAccounts
     .filter((account) => account.currentBill > 0 && daysUntil(account.dueDate) != null && daysUntil(account.dueDate)! >= 0 && daysUntil(account.dueDate)! <= 10)
     .sort((a, b) => (daysUntil(a.dueDate) ?? 999) - (daysUntil(b.dueDate) ?? 999))
     .slice(0, 3);
@@ -160,15 +157,16 @@ export function MobileOverviewDashboard({
           </div>
         ) : null}
 
-        {/* 近 12 个月收支：与桌面同位（Hero 卡下方、卡片上方），隐藏金额时整块不画柱。 */}
-        {monthlyCashFlow.length > 0 ? (
-          <section className="rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
-            <div className="flex items-center gap-2 px-3 pb-1 pt-3 text-sm font-semibold text-slate-950">
-              <BarChart3 className="h-4 w-4 text-sky-500" />
-              {t("overview.last12MonthsCashFlow")}
-            </div>
-            <div className="px-2 pb-2">
-              <MonthlyCashFlowChart rows={monthlyCashFlow} isRedUp={isRedUp} compact masked={!showAmounts} />
+        {/* 收支统计表 + 左右切换（投资盈亏表/资产统计表）：与桌面同位（Hero 卡下方、卡片上方）。 */}
+        {monthlyCashFlow.length > 0 || (assetLevels ?? []).length > 0 || (investPnLRows ?? []).length > 0 ? (
+          <section className="overflow-hidden rounded-2xl bg-white px-2 shadow-sm ring-1 ring-slate-200">
+            <div className="px-1 pb-2">
+              <OverviewCashFlowAssetPanel
+                monthlyCashFlow={monthlyCashFlow}
+                assetLevels={assetLevels ?? []}
+                investPnLRows={investPnLRows ?? []}
+                isRedUp={isRedUp}
+              />
             </div>
           </section>
         ) : null}

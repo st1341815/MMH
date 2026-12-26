@@ -34,6 +34,8 @@ export default async function OverviewPage() {
         id: true,
         name: true,
         kind: true,
+        isAggregate: true,
+        parentId: true,
         numberMasked: true,
         groupId: true,
         investProductType: true,
@@ -57,6 +59,8 @@ export default async function OverviewPage() {
       monthIncome={summary.monthIncome}
       monthExpense={summary.monthExpense}
       monthlyCashFlow={summary.monthlyCashFlow}
+      assetLevels={summary.assetLevels}
+      investPnLRows={summary.investPnLRows}
       accountList={summary.dailyAccountList}
       creditAccountList={summary.creditAccountList}
       liabilityAccountList={summary.liabilityAccountList}

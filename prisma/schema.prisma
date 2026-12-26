@@ -48,6 +48,10 @@ model Account {
   // 升级时不迁移任何流水：父是新行，原账户原地降级为默认币种子户。
   parentId                                                   String?
   isAggregate                                                Boolean                     @default(false)
+  // 多币种信用卡开关（2026-12-21 用户裁定）：默认开启，只有信用卡使用。开启时首次出现
+  // 非本币消费/转入才懒升级为「父账户 + 默认币种子户 + 新币种子户」；关闭则禁止外币
+  // 消费与转入。已有外币子户或外币流水时不允许取消。
+  allowForeignCurrency                                       Boolean                     @default(false)
   isConsumerLoan                                             Boolean                     @default(false)
   loanType                                                   LoanType?
   loanCategoryId                                             String?
@@ -260,16 +264,26 @@ model Attachment {
 }
 
 model BillOverride {
-  id             String   @id @default(cuid())
-  accountId      String
-  statementMonth String
-  amount         Decimal  @db.Decimal(18, 2)
-  note           String?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @default(now()) @updatedAt
-  Account        Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  id              String   @id @default(cuid())
+  accountId       String
+  statementMonth  String
+  /// 账单币种：人民币账单 = CNY（默认），外币账单（如华夏美元账单）= USD。
+  /// 同一账期可以同时有 CNY 与外币两条覆盖记录。
+  currency        String   @default("CNY")
+  /// 本期应还（该币种账单摘要的 statementAmount，或用户手改的金额）。
+  amount          Decimal  @db.Decimal(18, 2)
+  /// 以下为对账单该币种「账务信息」块里的原始数字（仅导入时写入；人民币行可空）。
+  previousBalance Decimal? @db.Decimal(18, 2)
+  paidAmount      Decimal? @db.Decimal(18, 2)
+  newCharges      Decimal? @db.Decimal(18, 2)
+  adjustments     Decimal? @db.Decimal(18, 2)
+  interest        Decimal? @db.Decimal(18, 2)
+  note            String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+  Account         Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
-  @@unique([accountId, statementMonth])
+  @@unique([accountId, statementMonth, currency])
   @@index([accountId])
   @@index([statementMonth])
 }
@@ -1635,6 +1649,8 @@ model HouseholdPreference {
   /// 合并账单（同机构 + 同所有人）的信用卡在侧边栏折叠成一条「机构·信用卡」。
   sidebarMergeConsolidatedCreditCards Boolean       @default(false)
   detailDateBackground              Boolean         @default(false)
+  /// 交易明细单击行即勾选复选（默认开：与历史行为一致；关闭后只能用行首勾选框选择）。
+  detailSelectOnRowClick            Boolean         @default(true)
   /// 明细默认观测窗口（年）。0 = 不限（全部时间）。「全部」视图与首屏都按它裁数据。
   detailWindowYears                 Int             @default(5)
   rowHeightMode                     Int             @default(35)
@@ -2124,11 +2140,14 @@ model SponsorTipIntent {
   amount      Decimal    @db.Decimal(10, 2)
   status      String     @default("pending")
   claimedAt   DateTime?
+  confirmedAt DateTime?
+  tipIntentId String?
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @default(now()) @updatedAt
   User        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   Household   Household? @relation(fields: [householdId], references: [id], onDelete: SetNull)
 
+  @@unique([tipIntentId])
   @@index([userId, createdAt])
   @@index([householdId, createdAt])
   @@index([email])

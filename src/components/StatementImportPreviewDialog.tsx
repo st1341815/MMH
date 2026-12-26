@@ -160,6 +160,15 @@ export type StatementImportPreviewItem = {
     billingDay?: number;
     repaymentDay?: number;
     statementAmount?: number;
+    statementSummaries?: Array<{
+      currency: string;
+      statementAmount: number;
+      previousBalance: number;
+      paidAmount: number;
+      newCharges: number;
+      adjustments: number;
+      interest: number;
+    }>;
     statementOutflowTotal?: number;
     statementInflowTotal?: number;
     statementPeriodStart?: string;
@@ -212,6 +221,8 @@ type StatementImportPreviewDialogProps = {
   sourceOwnerName?: string | null;
   /** 被解析的流水文件名：可据此推断所有人。 */
   sourceFileName?: string | null;
+  /** 邮件账单导入：判重按「同日期同金额全部覆盖」的优先口径，命中即覆盖不弹确认。 */
+  mailImport?: boolean;
   busy?: boolean;
   /** 分批导入进度：宿主分批提交时传入，弹窗底部显示进度条 */
   importProgress?: { imported: number; total: number } | null;
@@ -799,6 +810,7 @@ export function StatementImportPreviewDialog({
   sourceAccountId = null,
   sourceOwnerName = null,
   sourceFileName = null,
+  mailImport = false,
   busy = false,
   importProgress = null,
   tabs = null,
@@ -1722,12 +1734,16 @@ export function StatementImportPreviewDialog({
     );
   }
 
-  function applyPreviewReplace(field: PreviewEditField, value: string) {
+  function applyPreviewReplace(field: PreviewEditField, value: string, perRowValues?: Array<{ id: string; value: string }>) {
     if (!settingsBootstrapLoaded) throw new Error(t("batchImport.processingDataTitle"));
     const sourceRows = rows;
     const effectiveSelectedKeys = selectedKeys;
     const selectedRowKeys = Array.from(effectiveSelectedKeys);
     if (selectedRowKeys.length === 0) throw new Error(t("statementImportPreview.selectRowsFirst"));
+    // 公式引用逐行算出的值按行 key 覆盖统一 value（数字字面量，evaluate 会原样返回）。
+    const perRowValueById = perRowValues
+      ? new Map(perRowValues.map((entry) => [entry.id, entry.value] as const))
+      : null;
     let changed = 0;
     let invalid = 0;
     const nextRows = sourceRows.map((row) => {
@@ -1736,7 +1752,7 @@ export function StatementImportPreviewDialog({
         const currentValue = field === "amount"
           ? row.item.amount
           : Number(row.item[field] ?? 0) || 0;
-        const computed = evaluateCalcInputExpression(value, currentValue);
+        const computed = evaluateCalcInputExpression(perRowValueById?.get(row.key) ?? value, currentValue);
         if (computed == null) {
           invalid++;
           return row;
@@ -1813,11 +1829,13 @@ export function StatementImportPreviewDialog({
     const selectedItems = selectedRows.map((row) => previewItemForImport(row.item));
     if (selectedItems.length === 0) return;
     // 唯一判重出口：所有入口（明细页 Excel、设置页邮件、邮件自动导入、AI 助手、批量导入页）
-    // 都在这里，按「日期 + 交易身份」整组比对笔数与金额；必须在宿主分批提交**之前**问，
+    // 都在这里，按「日期 + 交易身份」整组比对笔数与金额；邮件导入走优先口径
+    // （同日期同金额全部覆盖，不要求笔数一致）。必须在宿主分批提交**之前**问，
     // 否则每批只有一部分行，笔数永远对不上。
     const duplicateChoice = await guardStatementDuplicateImport(
       selectedItems as unknown as Array<Record<string, unknown>>,
       t,
+      { mailImport },
     );
     if (duplicateChoice === "cancel") return;
     await onConfirm(selectedItems, {
@@ -1879,7 +1897,6 @@ export function StatementImportPreviewDialog({
       { value: "institution", label: t(IMPORT_PREVIEW_FIELD_LABEL_KEYS.institution), kind: "text", placeholder: t("statementImportPreview.institutionPlaceholder") },
       { value: "outflow", label: t(IMPORT_PREVIEW_FIELD_LABEL_KEYS.outflow), kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
       { value: "inflow", label: t(IMPORT_PREVIEW_FIELD_LABEL_KEYS.inflow), kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
-      { value: "amount", label: t(IMPORT_PREVIEW_FIELD_LABEL_KEYS.amount), kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
     ],
     [previewAccountReplaceOptions, previewCategoryReplaceOptions, t],
   );
@@ -2393,6 +2410,10 @@ export function StatementImportPreviewDialog({
                     buttonTitle={t("statementImportPreview.batchEditSelected", { count: fallbackSelectedKeys.size })}
                     messageClassName="sr-only"
                     onApply={applyPreviewReplace}
+                    referenceColumns={columns}
+                    referenceRows={fallbackRows.filter((row) => fallbackSelectedKeys.has(row.key))}
+                    getRowId={(row) => row.key}
+                    onApplyRows={(field, values) => applyPreviewReplace(field, values[0]?.value ?? "0", values)}
                   />
                 )}
                 toolbarRightContent={(

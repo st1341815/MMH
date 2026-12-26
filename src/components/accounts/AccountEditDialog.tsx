@@ -11,7 +11,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Banknote, Building2, CreditCard, Landmark, Layers, PiggyBank, Wallet, X } from "lucide-react";
+import { Banknote, Building2, CreditCard, Landmark, PiggyBank, Wallet, X } from "lucide-react";
 import type { AccountKind } from "@prisma/client";
 import { ModalLayer } from "@/components/ModalLayer";
 import { SmartSelect } from "@/components/SmartSelect";
@@ -24,11 +24,13 @@ import { SettingsInfoHint, useHideSettingDescriptions } from "@/components/setti
 import { institutionTypeLabel, isSettlementCounterpartyType, kindColor, kindIconName, kindOrder } from "@/lib/account-kinds";
 import { PRODUCT_TYPES, supportsCostBasisMethod } from "@/lib/investment-config";
 import { CURRENCY_OPTIONS, normalizeCurrency } from "@/lib/currency";
+import { isMultiCurrencyAccount } from "@/lib/account-hierarchy";
 import { FIXED_ASSET_TYPES, isFixedAssetAccountLike } from "@/lib/fixed-asset";
 import { TRADING_CALENDARS, supportsTradingCalendarForAccount } from "@/lib/fund/trading-calendar";
 import {
   accountKindOptionsForEdit,
   accountRecordLockErrorKey,
+  defaultAllowForeignCurrency,
   isDepositAccount,
   supportsMultiCurrencyHierarchy,
 } from "@/lib/account-kind-utils";
@@ -131,6 +133,7 @@ type Account = {
   primaryCardId?: string | null;
   billingDayTxPeriod?: string | null;
   creditLimit: string | null; numberMasked: string | null;
+  allowForeignCurrency?: boolean | null;
   investProductType: string | null; costBasisMethod: string | null;
   fundUnitsDecimals?: number | null;
   tradingCalendar?: string | null;
@@ -170,6 +173,7 @@ function accountParentErrorKey(code: string | undefined) {
     case "ACCOUNT_PARENT_KIND_MISMATCH": return "settings.accounts.parentError.kindMismatch";
     case "ACCOUNT_HIERARCHY_KIND_NOT_ALLOWED": return "settings.accounts.parentError.kindNotAllowed";
     case "ACCOUNT_PARENT_KIND_NOT_ALLOWED": return "settings.accounts.parentError.kindNotAllowed";
+    case "ACCOUNT_FOREIGN_CURRENCY_IN_USE": return "settings.accounts.parentError.foreignCurrencyInUse";
     default: return "";
   }
 }
@@ -274,22 +278,6 @@ export function AccountEditDialog({
   const [creditLimitRulesError, setCreditLimitRulesError] = useState("");
   const creditLimitRulesRequestRef = useRef(0);
   const [editError, setEditError] = useState("");
-  const [upgradingMultiCurrency, setUpgradingMultiCurrency] = useState(false);
-  const parentAccountOptions = useMemo<Array<{ id: string; label: string; kind: string; subLabel: string }>>(
-    () => accounts
-      // 只有资金账户（现金、借记卡、电子钱包）能当父账户；信用卡不参与多币种层级，历史遗留的非资金父账户也不再作为新挂接候选。
-      .filter((account) => account.isAggregate === true && account.id !== editingId && supportsMultiCurrencyHierarchy(account.kind))
-      .map((account) => ({
-        id: account.id,
-        label: account.name,
-        // 子账户必须与父账户同类型：选项按当前编辑的类型过滤，避免选到保存必失败的项。
-        kind: normalizedAccountKind(account),
-        subLabel: tf("settings.accounts.hierarchyChildCount", {
-          count: accounts.filter((child) => child.parentId === account.id).length,
-        }),
-      })),
-    [accounts, editingId, tf],
-  );
   // Nested creation from SmartSelect in inline edit
   const [nestedEntityType, setNestedEntityType] = useState<"institution" | "group" | null>(null);
 
@@ -500,9 +488,10 @@ export function AccountEditDialog({
       fundUnitsDecimals: String(a.fundUnitsDecimals ?? 2),
       tradingCalendar: a.tradingCalendar || "cn_fund",
       isConsumerLoan: a.isConsumerLoan === true ? "true" : "false",
+      allowForeignCurrency: a.allowForeignCurrency == null
+        ? (defaultAllowForeignCurrency(editKind) ? "true" : "false")
+        : (a.allowForeignCurrency ? "true" : "false"),
       loanCategoryId: editKind === "loan" ? a.loanCategoryId || "" : "",
-      // 多币种归属：空串 = 根账户（独立账户），否则为父账户 id。
-      parentId: a.parentId || "",
       // 货基关联不随表单提交：卡片上的「关联 / 解绑」直接 PUT，避免顺手保存把计息起始日覆盖成今天。
     };
   }
@@ -636,6 +625,13 @@ export function AccountEditDialog({
       // 额度由「额度变更记录」按生效日期管理，表单不再提交，避免覆盖刚加的记录。
       delete payload.creditLimit;
     }
+    // 父/子归属由首次外币交易自动懒升级产生，不再随表单提交。
+    delete payload.parentId;
+    if (supportsMultiCurrencyHierarchy(nextKind) && !previousAccount?.parentId) {
+      payload.allowForeignCurrency = editForm.allowForeignCurrency === "false" ? "false" : "true";
+    } else {
+      delete payload.allowForeignCurrency;
+    }
     const res = await fetch("/api/v1/accounts", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -688,65 +684,6 @@ export function AccountEditDialog({
     void refreshSettingsAccounts("account:update");
   }
 
-  /** 取消多币种：只在父账户仅剩一个子户时可用（子户提为根账户、父行删除）。 */
-  async function downgradeMultiCurrencyParent(target: Account) {
-    if (upgradingMultiCurrency) return;
-    const childCount = subAccountCountByParentId.get(target.id) ?? 0;
-    const confirmed = await showConfirmDialog({
-      title: t("settings.accounts.parentAccountDowngradeTitle"),
-      message: tf("settings.accounts.parentAccountDowngradeMessage", { name: target.name, count: childCount }),
-      tone: "danger",
-    });
-    if (!confirmed) return;
-    setUpgradingMultiCurrency(true);
-    setEditError("");
-    try {
-      const res = await fetch(`/api/v1/accounts/${encodeURIComponent(target.id)}/multi-currency`, { method: "DELETE" });
-      const data = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
-      if (!res.ok || data?.ok !== true) {
-        setEditError(data?.error ?? t("settings.accounts.parentAccountDowngradeFailed"));
-        return;
-      }
-      setEditingId(null);
-      setEditFormBaseline({});
-      clearEditQuery();
-      await refreshSettingsAccounts("account:multi-currency-downgrade");
-    } catch {
-      setEditError(t("settings.accounts.parentAccountDowngradeFailed"));
-    } finally {
-      setUpgradingMultiCurrency(false);
-    }
-  }
-
-  /** 把正在编辑的账户升级为多币种父账户（父行新建、本账户原地降级为币种子户）。 */
-  async function upgradeEditingAccountToMultiCurrency(target: Account) {
-    if (upgradingMultiCurrency) return;
-    const confirmed = await showConfirmDialog({
-      title: t("settings.accounts.parentAccountUpgradeTitle"),
-      message: tf("settings.accounts.parentAccountUpgradeMessage", { name: target.name }),
-    });
-    if (!confirmed) return;
-    setUpgradingMultiCurrency(true);
-    setEditError("");
-    try {
-      const res = await fetch(`/api/v1/accounts/${encodeURIComponent(target.id)}/multi-currency`, { method: "POST" });
-      const data = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
-      if (!res.ok || data?.ok !== true) {
-        setEditError(data?.error ?? t("settings.accounts.parentAccountUpgradeFailed"));
-        return;
-      }
-      await refreshSettingsAccounts("account:multi-currency-upgrade");
-      // 升级后本账户变成子账户（id 不变），用最新数据重开编辑以显示新的归属。
-      const freshAccounts = (getCachedSettingsAccountData()?.accounts ?? []) as Account[];
-      const freshAccount = freshAccounts.find((account) => account.id === target.id);
-      if (freshAccount) openEdit(freshAccount);
-    } catch {
-      setEditError(t("settings.accounts.parentAccountUpgradeFailed"));
-    } finally {
-      setUpgradingMultiCurrency(false);
-    }
-  }
-
   /** 换「所有人」：货基关联（代码 + 起始日）不随表单走，由卡片单独操作，这里只改归属。 */
   function changeEditOwner(ownerId: string) {
     setEditForm((current) => ({ ...current, groupId: ownerId }));
@@ -794,8 +731,8 @@ export function AccountEditDialog({
       // Loan category sits one level below the account kind: default it when switching to "loan",
       // clear it when switching away (the server clears it too).
       loanCategoryId: nextKind === "loan" ? (f.loanCategoryId || loanCategories[0]?.id || "") : "",
-      // 子账户必须与父账户同类型：切换类型时先解除归属，否则保存会被后端拒绝。
-      parentId: nextKind === f.kind ? f.parentId : "",
+      // 多币种开关默认值跟随账户类型：现金/信用卡默认全币种，其余默认本币。
+      allowForeignCurrency: defaultAllowForeignCurrency(nextKind) ? "true" : "false",
       // 换类型/机构后附属卡主卡候选可能整组变化，不允许沿用旧选择。
       primaryCardId: nextInstitutionId === f.institutionId && nextKind === f.kind ? f.primaryCardId : "",
     }));
@@ -840,6 +777,15 @@ export function AccountEditDialog({
         const loanLockedWrapperCls = loanEditLocked ? "pointer-events-none opacity-60" : "";
         const editKind = (editForm.kind || normalizedKind) as AccountKind | "fixed_asset";
         const isFixedAssetKind = editKind === "fixed_asset";
+        // 多币种账户：根账户（含历史聚合父账户）且多币种开关未关，币种显示「多币种」而不是本位币。
+        // 币种子户各自按币种显示，不参与该判定。
+        const isMultiCurrencyRoot = supportsMultiCurrencyHierarchy(editKind) && !editingAccount.parentId;
+        const editIsMultiCurrencyAccount = isMultiCurrencyAccount({
+          kind: editKind,
+          parentId: editingAccount.parentId,
+          isAggregate: editingAccount.isAggregate,
+          allowForeignCurrency: editForm.allowForeignCurrency !== "false",
+        });
         const isInvestmentKind = editKind === "investment" || isFixedAssetKind;
         const editInvestProductType = editForm.investProductType || (isFixedAssetKind ? "property" : "fund");
         const showCostBasisMethod = isInvestmentKind && supportsCostBasisMethod(editInvestProductType);
@@ -865,13 +811,6 @@ export function AccountEditDialog({
         const editKindOptions = kindEdit.options;
         // 父账户的类型必须与子户一致，编辑时锁死（服务端同样拒绝变更）。
         const kindSelectDisabled = loanEditLocked || kindEdit.kindSelectDisabled || editingAccount.isAggregate === true;
-        // 父账户候选按账户类型过滤：子账户必须与父账户同类型。
-        const parentOptionsForKind = parentAccountOptions
-          .filter((option) => option.kind === editKind)
-          .map(({ id, label, subLabel }) => ({ id, label, subLabel }));
-        // 只有资金账户（现金/借记卡/电子钱包）允许父子层级；信用卡不参与（2026-12-18 用户裁定）。
-        // 历史数据里若已有归属，仍显示下拉以便解除，但不允许新挂接/升级。
-        const supportsHierarchy = supportsMultiCurrencyHierarchy(editKind);
         const settlementCounterparties = counterparties.filter((counterparty) => isSettlementCounterpartyType(counterparty.type));
         // Resolve the current account's object even when it is outside the
         // settlement-counterparty filter, such as a merchant fallback.
@@ -909,10 +848,12 @@ export function AccountEditDialog({
                       {kindIcon(normalizedKind)}
                       {accountKindLabel(normalizedKind)}
                     </span>
-                    <span className="shrink-0 tabular-nums text-slate-400">{normalizeCurrency(editForm.currency || editingAccount.currency || baseCurrency)}</span>
-                    {editingAccount.isAggregate ? (
-                      <span className="shrink-0 rounded bg-sky-50 px-1 py-px text-sky-700">{t("settings.accounts.hierarchyMultiCurrency")}</span>
-                    ) : editingAccount.parentId ? (
+                    <span className="shrink-0 tabular-nums text-slate-400">
+                      {editIsMultiCurrencyAccount
+                        ? t("settings.accounts.hierarchyMultiCurrency")
+                        : normalizeCurrency(editForm.currency || editingAccount.currency || baseCurrency)}
+                    </span>
+                    {editingAccount.parentId && normalizedKind !== "bank_credit" ? (
                       <span className="shrink-0 rounded bg-slate-100 px-1 py-px text-slate-500">
                         {t("settings.accounts.hierarchyChildBadge")}
                       </span>
@@ -938,8 +879,10 @@ export function AccountEditDialog({
               ) : null}
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
               {/* 多币种归属：父账户/子账户的关系只读展示（关系由转账时自动创建或升级产生）。
-                  「父账户只统计、不能记账」这类解释只在新手期显示，老用户只看归属事实。 */}
-              {editingAccount.parentId ? (
+                  「父账户只统计、不能记账」这类解释只在新手期显示，老用户只看归属事实。
+                  信用卡不显示：多币种信用卡的父壳只是统计壳，原卡（默认币种子户）就是
+                  记账单元，给它标「归属父账户」是误导（2026-12-22 用户裁定）。 */}
+              {editingAccount.parentId && normalizedKind !== "bank_credit" ? (
                 <div className="mb-3 rounded-md border border-slate-200/70 border-l-[3px] border-l-slate-300 bg-slate-50/80 px-2.5 py-1.5 text-[11px] leading-4 text-slate-600">
                   {hideSettingDescriptions
                     ? tf("settings.accounts.hierarchyParentOwner", {
@@ -958,17 +901,6 @@ export function AccountEditDialog({
                       ? `${t("settings.accounts.hierarchyMultiCurrency")} · ${tf("settings.accounts.hierarchyChildCount", { count: subAccountCountByParentId.get(editingAccount.id) ?? 0 })}`
                       : tf("settings.accounts.hierarchyAggregateHint", { count: subAccountCountByParentId.get(editingAccount.id) ?? 0 })}
                   </div>
-                  {/* 0 个子户（可直接新建的空父账户）也能取消：后端会删掉父行。 */}
-                  {(subAccountCountByParentId.get(editingAccount.id) ?? 0) <= 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => void downgradeMultiCurrencyParent(editingAccount)}
-                      disabled={upgradingMultiCurrency}
-                      className="mt-1 text-[11px] font-medium text-rose-600 underline decoration-dotted underline-offset-2 transition-colors hover:text-rose-700 disabled:cursor-not-allowed disabled:text-slate-300"
-                    >
-                      {t("settings.accounts.parentAccountDowngrade")}
-                    </button>
-                  ) : null}
                 </div>
               ) : null}
               {loanEditLocked ? (
@@ -1045,50 +977,6 @@ export function AccountEditDialog({
                     ))}
                   </datalist>
                 </div>
-                {/* 信用卡不提供多币种父账户（2026-12-18 用户裁定）。其他资金账户仍保留上级账户下拉；
-                    历史数据已有归属时仍显示，方便解除。 */}
-                {editKind !== "bank_credit" && !editingAccount.isAggregate && (supportsHierarchy || Boolean(editForm.parentId)) && (
-                  <div>
-                    {/* 表单里不再写解释长句：「父账户只统计不记账」「怎么产生父账户」都收进 i 图标悬浮。
-                        「改为多币种父账户」是下拉底部的动作行，同样只在悬浮时给出后果说明。 */}
-                    <label className="mb-1 flex items-center gap-1 text-xs text-slate-500">
-                      <span>{t("settings.accounts.parentAccount")}</span>
-                      <SettingsInfoHint
-                        text={parentOptionsForKind.length === 0
-                          ? t("settings.accounts.parentAccountEmpty")
-                          : editForm.parentId
-                            ? t("settings.accounts.parentAccountHint")
-                            : t("settings.accounts.parentAccountNoneHint")}
-                      />
-                    </label>
-                    <SmartSelect mode="single" value={editForm.parentId || ""}
-                      onChange={id => setEditForm(f => ({ ...f, parentId: id }))}
-                      options={parentOptionsForKind}
-                      placeholder={t("settings.accounts.parentAccountNone")}
-                      behavior={{
-                        // 触发器和同排输入框一样高（h-8），否则整行高度参差不齐。
-                        density: "compact",
-                        // 下拉比单元格宽：底部动作行带一句后果说明，挤在 130px 的格子里会被截断。
-                        minDropdownWidth: 264,
-                        // 子账户不能再升级成父账户（服务端同样拒绝），先解除归属保存后再升级；
-                        // 非资金账户不允许升级为多币种父账户。
-                        footerAction: !editForm.parentId && supportsHierarchy
-                          ? {
-                              label: upgradingMultiCurrency
-                                ? t("settings.accounts.parentAccountUpgrading")
-                                : t("settings.accounts.parentAccountUpgrade"),
-                              hint: t("settings.accounts.parentAccountUpgradeInlineHint"),
-                              title: t("settings.accounts.parentAccountUpgradeHint"),
-                              icon: <Layers className="h-3.5 w-3.5" />,
-                              tone: "accent",
-                              disabled: upgradingMultiCurrency,
-                              onClick: () => void upgradeEditingAccountToMultiCurrency(editingAccount),
-                            }
-                          : undefined,
-                      }}
-                    />
-                  </div>
-                )}
                 {supportsInstitution && (
                   <div>
                     <label className={FIELD_LABEL_CLS}>{t("settings.accounts.institution")}</label>
@@ -1147,17 +1035,41 @@ export function AccountEditDialog({
                   </div>
                 )}
                 <div>
-                  <label className={FIELD_LABEL_CLS}>{t("settings.accounts.currency")}</label>
+                  {/* 多币种账户（2026-12-22 用户裁定）：币种下拉即多币种开关，不再单设勾选框；
+                      选「多币种」开启，选具体币种为单币种；有流水后只能在本位币与「多币种」之间切换。 */}
+                  <label className={`${FIELD_LABEL_CLS} flex items-center gap-1`}>
+                    <span>{t("settings.accounts.currency")}</span>
+                    {supportsMultiCurrencyHierarchy(editKind) ? <SettingsInfoHint text={t("settings.accounts.allowForeignCurrencyHint")} /> : null}
+                  </label>
                   <select
-                    value={normalizeCurrency(editForm.currency || baseCurrency)}
-                    onChange={e => setEditForm(f => ({ ...f, currency: e.target.value }))}
-                    // 父账户是统计单元：币种固定为账簿本位币（服务端同样强制）。
-                    disabled={loanEditLocked || hasRecords || editingAccount.isAggregate === true}
+                    value={editIsMultiCurrencyAccount ? "__multi_currency__" : normalizeCurrency(editForm.currency || baseCurrency)}
+                    onChange={e => {
+                      const value = e.target.value;
+                      // 选「多币种」= 打开多币种开关；选具体币种 = 单币种（底层 currency 仍存真实币种）。
+                      if (value === "__multi_currency__") {
+                        setEditForm(f => ({ ...f, allowForeignCurrency: "true" }));
+                        return;
+                      }
+                      setEditForm(f => ({
+                        ...f,
+                        currency: value,
+                        ...(isMultiCurrencyRoot ? { allowForeignCurrency: "false" } : {}),
+                      }));
+                    }}
+                    // 聚合父账户的统计币种仍是账簿本位币：只允许在「多币种」与本位币之间切换
+                    // （选具体币种 = 关闭多币种，服务端会校验是否仍有外币子户/流水）。
+                    disabled={loanEditLocked || (hasRecords && !isMultiCurrencyRoot) || (editingAccount.isAggregate === true && !isMultiCurrencyRoot)}
                     className={FIELD_INPUT_CLS}
                   >
-                    {CURRENCY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>{t(`entityForm.currency.${option.value.toLowerCase()}`)}</option>
-                    ))}
+                    {isMultiCurrencyRoot ? (
+                      <option value="__multi_currency__">{t("settings.accounts.hierarchyMultiCurrency")}</option>
+                    ) : null}
+                    {CURRENCY_OPTIONS
+                      .filter((option) => !(isMultiCurrencyRoot && (hasRecords || editingAccount.isAggregate === true))
+                        || option.value === normalizeCurrency(editForm.currency || baseCurrency))
+                      .map((option) => (
+                        <option key={option.value} value={option.value}>{t(`entityForm.currency.${option.value.toLowerCase()}`)}</option>
+                      ))}
                   </select>
                 </div>
                 {isInvestmentKind && (

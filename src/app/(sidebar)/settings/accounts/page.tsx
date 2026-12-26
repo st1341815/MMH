@@ -56,6 +56,7 @@ import { useI18n } from "@/lib/i18n";
 import { CredentialPasswordField } from "@/components/CredentialPasswordField";
 import { showConfirmDialog } from "@/lib/client/confirm-dialog";
 import { CURRENCY_OPTIONS, normalizeCurrency } from "@/lib/currency";
+import { isMultiCurrencyAccount } from "@/lib/account-hierarchy";
 import { formatCurrencyMoney } from "@/lib/format";
 import { getColorSchemeFromCookie, pnlColor, type ColorScheme } from "@/lib/client/colors";
 import { formatDateDisplay } from "@/lib/date-utils";
@@ -147,6 +148,7 @@ type Account = {
   primaryCardId?: string | null;
   billingDayTxPeriod?: string | null;
   creditLimit: string | null; numberMasked: string | null;
+  allowForeignCurrency?: boolean | null;
   investProductType: string | null; costBasisMethod: string | null;
   fundUnitsDecimals?: number | null;
   tradingCalendar?: string | null;
@@ -261,6 +263,7 @@ function accountParentErrorKey(code: string | undefined) {
     case "ACCOUNT_PARENT_KIND_MISMATCH": return "settings.accounts.parentError.kindMismatch";
     case "ACCOUNT_HIERARCHY_KIND_NOT_ALLOWED": return "settings.accounts.parentError.kindNotAllowed";
     case "ACCOUNT_PARENT_KIND_NOT_ALLOWED": return "settings.accounts.parentError.kindNotAllowed";
+    case "ACCOUNT_FOREIGN_CURRENCY_IN_USE": return "settings.accounts.parentError.foreignCurrencyInUse";
     default: return "";
   }
 }
@@ -574,6 +577,15 @@ export default function SettingsAccountsPage() {
     getCreditCardLabelTemplatePreference(), readAccountDisplaySettings());
 
   const accountDisplayName = (account: Account) => accountDisplayOption(account).label;
+  // 多币种账户不显示「人民币」，统一显示「多币种」；币种子户仍按各自币种显示。
+  const accountIsMultiCurrency = (account: Account) => isMultiCurrencyAccount({
+    kind: normalizedAccountKind(account),
+    parentId: account.parentId,
+    isAggregate: account.isAggregate,
+    allowForeignCurrency: account.allowForeignCurrency,
+  });
+  const accountCurrencyLabel = (account: Account) =>
+    accountIsMultiCurrency(account) ? t("settings.accounts.hierarchyMultiCurrency") : account.currency;
 
   const normalizeSearchText = (value: string | null | undefined) => value?.trim().toLowerCase() ?? "";
   const accountMatchesNameQuery = (account: Account, query: string) => {
@@ -582,9 +594,9 @@ export default function SettingsAccountsPage() {
     const haystack = [
       account.name,
       accountDisplayName(account),
-      // 子账户也能用父账户名搜到；父账户能按「多币种」搜到。
+      // 子账户也能用父账户名搜到；多币种账户能按「多币种」搜到。
       account.parentId ? accountNameById.get(account.parentId) ?? "" : "",
-      account.isAggregate ? t("settings.accounts.hierarchyMultiCurrency") : "",
+      account.isAggregate || accountIsMultiCurrency(account) ? t("settings.accounts.hierarchyMultiCurrency") : "",
       account.note,
       account.numberMasked,
       account.AccountGroup?.name,
@@ -1397,9 +1409,9 @@ export default function SettingsAccountsPage() {
       width: 68,
       minWidth: 56,
       hideable: true,
-      sortValue: (a) => a.currency,
-      filterText: (a) => a.currency,
-      render: (a) => <span className="tabular-nums text-slate-600">{a.currency}</span>,
+      sortValue: (a) => accountCurrencyLabel(a),
+      filterText: (a) => accountCurrencyLabel(a),
+      render: (a) => <span className="tabular-nums text-slate-600">{accountCurrencyLabel(a)}</span>,
     },
     {
       // 余额列（2026-11-13）：口径全部由服务端 /api/v1/accounts/internal 算好
@@ -1593,9 +1605,27 @@ export default function SettingsAccountsPage() {
     [accountTableColumns],
   );
 
+  // 最后一个现金账户 / 最后一个借记卡账户不允许删除（服务端同样拦截）。
+  const essentialAccountDeleteBlockedIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of accounts) {
+      if (a.isPlaceholder || (a.kind !== "cash" && a.kind !== "bank_debit")) continue;
+      counts.set(a.kind, (counts.get(a.kind) ?? 0) + 1);
+    }
+    const blocked = new Set<string>();
+    for (const a of accounts) {
+      if (a.isPlaceholder) continue;
+      if ((a.kind === "cash" || a.kind === "bank_debit") && (counts.get(a.kind) ?? 0) <= 1) {
+        blocked.add(a.id);
+      }
+    }
+    return blocked;
+  }, [accounts]);
+
   const renderRowActions = useCallback((a: Account) => {
     // 分组表头是伪行，不能有「停用/编辑/删除」这类真账户动作。
     if (isGroupSummaryRow(a)) return null;
+    const deleteBlocked = essentialAccountDeleteBlockedIds.has(a.id);
     return (
     <>
       {!a.isPlaceholder && (
@@ -1615,11 +1645,15 @@ export default function SettingsAccountsPage() {
       <SettingsActionButton
         label={t("common.delete")}
         variant="delete"
+        disabled={deleteBlocked}
+        title={deleteBlocked
+          ? (a.kind === "cash" ? t("settings.accounts.deleteLastCashBlocked") : t("settings.accounts.deleteLastDebitBlocked"))
+          : undefined}
         onClick={(event) => void handleDeleteClick(event, a)}
       />
     </>
     );
-  }, [t, toggleActive, openEdit, handleDeleteClick]);
+  }, [t, toggleActive, openEdit, handleDeleteClick, essentialAccountDeleteBlockedIds]);
 
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden">
@@ -1760,6 +1794,7 @@ export default function SettingsAccountsPage() {
                   label: t("common.delete"),
                   icon: <Trash2 className="h-4 w-4" />,
                   tone: "danger",
+                  disabled: essentialAccountDeleteBlockedIds.has(a.id),
                   onAction: () => void handleDeleteClick(null, a),
                 });
 

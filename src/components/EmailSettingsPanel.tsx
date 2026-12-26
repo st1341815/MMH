@@ -246,6 +246,15 @@ type ParsedItemMeta = {
   billingDay?: number;
   repaymentDay?: number;
   statementAmount?: number;
+  statementSummaries?: Array<{
+    currency: string;
+    statementAmount: number;
+    previousBalance: number;
+    paidAmount: number;
+    newCharges: number;
+    adjustments: number;
+    interest: number;
+  }>;
   statementOutflowTotal?: number;
   statementInflowTotal?: number;
   statementPeriodStart?: string;
@@ -1547,6 +1556,7 @@ export function EmailSettingsPanel({
       counterparty: treatAsTransfer ? cleanOptionalText(item.counterparty) : cleanOptionalText(item.counterparty) || merchant.counterparty,
       institution: treatAsTransfer ? cleanOptionalText(item.institution) : cleanOptionalText(item.institution) || merchant.institution,
       postedDate,
+      currency: item.currency,
       originalCurrency: item.originalCurrency,
       originalAmount: item.originalAmount,
       _meta: item._meta ? {
@@ -1558,6 +1568,7 @@ export function EmailSettingsPanel({
         billingDay: item._meta.billingDay,
         repaymentDay: item._meta.repaymentDay,
         statementAmount: item._meta.statementAmount,
+        statementSummaries: item._meta.statementSummaries,
         statementOutflowTotal: item._meta.statementOutflowTotal,
         statementInflowTotal: item._meta.statementInflowTotal,
         statementPeriodStart: item._meta.statementPeriodStart,
@@ -1942,7 +1953,6 @@ export function EmailSettingsPanel({
       { value: "institution", label: importPreviewFieldLabels.institution, kind: "text", placeholder: t("statementImportPreview.institutionPlaceholder") },
       { value: "outflow", label: importPreviewFieldLabels.outflow, kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
       { value: "inflow", label: importPreviewFieldLabels.inflow, kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
-      { value: "amount", label: importPreviewFieldLabels.amount, kind: "number", placeholder: t("statementImportPreview.amountExpressionPlaceholder") },
       { value: "remark", label: importPreviewFieldLabels.remark, kind: "text", placeholder: t("statementImportPreview.remarkPlaceholder") },
     ];
   }, [hasImportPreview, importPreviewFieldLabels, previewTypeOptions, previewAccountReplaceOptions, previewCategoryReplaceOptions, previewDebitAccountReplaceOptions, t]);
@@ -2001,10 +2011,14 @@ export function EmailSettingsPanel({
     };
   }
 
-  function applyPreviewReplace(field: ImportPreviewEditableCell, value: string) {
+  function applyPreviewReplace(field: ImportPreviewEditableCell, value: string, perRowValues?: Array<{ id: string; value: string }>) {
     if (!importPreview) throw new Error(t("settings.email.noImportPreview"));
     const selectedPreviewKeys = Array.from(importPreview.selectedKeys);
     if (selectedPreviewKeys.length === 0) throw new Error(t("stockPanel.error.selectRowsFirst"));
+    // 公式引用逐行算出的值按行 key 覆盖统一 value（数字字面量，evaluate 会原样返回）。
+    const perRowValueById = perRowValues
+      ? new Map(perRowValues.map((entry) => [entry.id, entry.value] as const))
+      : null;
     let changed = 0;
     let invalid = 0;
     const nextItems = importPreview.items.map((row) => {
@@ -2013,7 +2027,7 @@ export function EmailSettingsPanel({
         const currentValue = field === "amount"
           ? row.item.amount
           : Number(row.item[field] ?? 0) || 0;
-        const computed = evaluateCalcInputExpression(value, currentValue);
+        const computed = evaluateCalcInputExpression(perRowValueById?.get(row.key) ?? value, currentValue);
         if (computed == null) {
           invalid++;
           return row;
@@ -2766,6 +2780,7 @@ export function EmailSettingsPanel({
         items={statementPreviewItems}
         defaultAccountName=""
         sourceAccountId={importPreview?.statementAccountId ?? selectedId ?? null}
+        mailImport
         busy={importing}
         onClose={() => {
           if (!importing) {
@@ -2850,6 +2865,10 @@ export function EmailSettingsPanel({
                     buttonTitle={t("statementImportPreview.batchEditSelected", { count: importPreview.selectedKeys.size })}
                     messageClassName="sr-only"
                     onApply={applyPreviewReplace}
+                    referenceColumns={importPreviewColumns}
+                    referenceRows={importPreview.items.filter((row) => importPreview.selectedKeys.has(row.key))}
+                    getRowId={(row) => row.key}
+                    onApplyRows={(field, values) => applyPreviewReplace(field, values[0]?.value ?? "0", values)}
                   />
                 )}
                 toolbarTitle={t("viewImport.previewTitle")}
