@@ -191,7 +191,7 @@ async function getSidebarData() {
   return { items, household, isRedUp, user };
 }
 
-export async function Sidebar() {
+export async function Sidebar({ containerClassName }: { containerClassName?: string } = {}) {
   const { items, household, isRedUp, user } = await getSidebarData();
   const cookieStore = await cookies();
   const initialPreferences = {
@@ -213,8 +213,45 @@ export async function Sidebar() {
   };
 
   return (
-    <Suspense fallback={<div className="h-screen w-72 flex-shrink-0 border-r border-foreground/5 bg-background" />}>
-      <SidebarClient items={items} household={household} isRedUp={isRedUp} user={user} initialPreferences={initialPreferences} />
+    <Suspense fallback={<div className={containerClassName ?? "h-screen w-72 flex-shrink-0 border-r border-foreground/5 bg-background"} />}>
+      <SidebarClient items={items} household={household} isRedUp={isRedUp} user={user} initialPreferences={initialPreferences} containerClassName={containerClassName} />
     </Suspense>
   );
+}
+
+/**
+ * 顶栏（方案 3）需要的三个导航显示开关（2026-12-27）。
+ *
+ * 与 SidebarClient 内部用的是**同一套判断依据**，只是提前到服务端算：
+ *   · showAllCashEntries  = cookie `sidebar_show_all_cash_entries` !== "false"
+ *   · showReimbursements  = cookie `sidebar_show_reimbursements` !== "false"
+ *   · hideFirstUseGuide   = cookie `sidebar_hide_initial_data` === "true"
+ *   · 费用报销还要「报销页真有条目可列」——判断条件与 /reimbursements 的查询一致：
+ *     往来款/贷款账户 + 对象勾了「是否报销」+ 方向为应收。
+ *
+ * 为什么单独查一次而不是从 Sidebar 里带出来：layout 里 TopNav 和抽屉里的 Sidebar
+ * 是两个独立的 Suspense 边界，顶栏不能等账户树整套（含余额、汇率折算）算完才出。
+ * 这里只做一个 count，代价很小。
+ */
+export async function getTopNavVisibility() {
+  await connection();
+  const ctx = await getCachedHouseholdScope();
+  const cookieStore = await cookies();
+  const showAllCashEntries = cookieStore.get("sidebar_show_all_cash_entries")?.value !== "false";
+  const showReimbursements = cookieStore.get("sidebar_show_reimbursements")?.value !== "false";
+  const hideFirstUseGuide = cookieStore.get("sidebar_hide_initial_data")?.value === "true";
+  if (!showReimbursements) {
+    return { showAllCashEntries, reimbursementEntryVisible: false, hideFirstUseGuide };
+  }
+  const reimbursableCount = await prisma.account.count({
+    where: {
+      ...ctx.hidFilter,
+      isActive: true,
+      isPlaceholder: { not: true },
+      kind: { in: [AccountKind.settlement, AccountKind.loan] },
+      liabilityDirection: "receivable",
+      Counterparty: { isReimbursable: true },
+    },
+  });
+  return { showAllCashEntries, reimbursementEntryVisible: reimbursableCount > 0, hideFirstUseGuide };
 }

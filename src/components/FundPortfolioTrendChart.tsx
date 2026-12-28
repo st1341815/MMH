@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   Area, Cell,
@@ -66,8 +65,6 @@ type Props = {
   initialData?: ApiResponse | null;
   /** Force the API to be called on mount even if initialData is present */
   refreshKey?: number;
-  /** Collapsible header (fund-holdings report page: fold to give the tables their space back) */
-  collapsible?: boolean;
 };
 
 function formatPct(v: number) {
@@ -118,12 +115,11 @@ function buildChartData(
   }));
 }
 
-export default function FundPortfolioTrendChart({ initialData, refreshKey, collapsible }: Props) {
+export default function FundPortfolioTrendChart({ initialData, refreshKey }: Props) {
   const { t } = useI18n();
   const [data, setData] = useState<ApiResponse | null>(initialData ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [collapsed, setCollapsed] = useState(false);
   const [range, setRange] = useState<RangeKey>("12m");
   const [benchmarkCode, setBenchmarkCode] = useState<string>(
     initialData?.benchmarkCode ?? DEFAULT_BENCHMARK_CODE,
@@ -259,281 +255,259 @@ export default function FundPortfolioTrendChart({ initialData, refreshKey, colla
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="px-4 py-3 border-b border-slate-200 bg-slate-50">
         <div className="flex items-center justify-between gap-2">
-          {collapsible ? (
+          <div className="text-sm font-semibold text-slate-800">
+            {t("stats.fundPortfolioTrend")}
+          </div>
+          <select
+            value={range}
+            onChange={(e) => onChangeRange(e.target.value as RangeKey)}
+            className="h-6 shrink-0 rounded border border-slate-300 bg-white px-1 text-[11px] text-slate-700"
+            aria-label={t("stats.timeRange")}
+            title={t("stats.timeRange")}
+          >
+            {RANGE_KEYS.map((key) => (
+              <option key={key} value={key}>{t(RANGE_LABEL_KEYS[key])}</option>
+            ))}
+          </select>
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {SERIES_CHIPS.map((chip) => (
             <button
+              key={chip.key}
               type="button"
-              className="flex items-center gap-1 text-sm font-semibold text-slate-800"
-              title={t(collapsed ? "common.expand" : "common.collapse")}
-              aria-label={t(collapsed ? "common.expand" : "common.collapse")}
-              aria-expanded={!collapsed}
-              onClick={() => setCollapsed(v => !v)}
+              onClick={chip.onToggle}
+              className={`h-6 px-2 rounded text-[11px] border flex items-center gap-1.5 ${
+                chip.active
+                  ? "bg-white border-slate-300 text-slate-700"
+                  : "bg-slate-100 border-slate-200 text-slate-400"
+              }`}
             >
-              {collapsed
-                ? <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-                : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
-              {t("stats.fundPortfolioTrend")}
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ background: chip.active ? chip.color : "#cbd5e1" }}
+              />
+              {chip.label}
             </button>
-          ) : (
-            <div className="text-sm font-semibold text-slate-800">
-              {t("stats.fundPortfolioTrend")}
-            </div>
-          )}
-          {!collapsed && (
+          ))}
+          {showBenchmark && (
             <select
-              value={range}
-              onChange={(e) => onChangeRange(e.target.value as RangeKey)}
-              className="h-6 shrink-0 rounded border border-slate-300 bg-white px-1 text-[11px] text-slate-700"
-              aria-label={t("stats.timeRange")}
-              title={t("stats.timeRange")}
+              value={benchmarkCode}
+              onChange={(e) => onChangeBenchmark(e.target.value)}
+              className="h-6 rounded border border-slate-300 bg-white px-1 text-[11px] text-slate-700"
+              aria-label={t(activeBenchmark.labelKey)}
+              title={t(activeBenchmark.labelKey)}
             >
-              {RANGE_KEYS.map((key) => (
-                <option key={key} value={key}>{t(RANGE_LABEL_KEYS[key])}</option>
+              {BENCHMARK_OPTIONS.map((option) => (
+                <option key={option.code} value={option.code}>{t(option.labelKey)}</option>
               ))}
             </select>
           )}
         </div>
-        {!collapsed && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            {SERIES_CHIPS.map((chip) => (
-              <button
-                key={chip.key}
-                type="button"
-                onClick={chip.onToggle}
-                className={`h-6 px-2 rounded text-[11px] border flex items-center gap-1.5 ${
-                  chip.active
-                    ? "bg-white border-slate-300 text-slate-700"
-                    : "bg-slate-100 border-slate-200 text-slate-400"
-                }`}
-              >
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ background: chip.active ? chip.color : "#cbd5e1" }}
-                />
-                {chip.label}
-              </button>
-            ))}
-            {showBenchmark && (
-              <select
-                value={benchmarkCode}
-                onChange={(e) => onChangeBenchmark(e.target.value)}
-                className="h-6 rounded border border-slate-300 bg-white px-1 text-[11px] text-slate-700"
-                aria-label={t(activeBenchmark.labelKey)}
-                title={t(activeBenchmark.labelKey)}
-              >
-                {BENCHMARK_OPTIONS.map((option) => (
-                  <option key={option.code} value={option.code}>{t(option.labelKey)}</option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
       </div>
 
-      {!collapsed && (
-        <div className="p-3">
-        {!hasData ? (
-          <div className="h-72 flex items-center justify-center text-xs text-slate-400">
-            {loading ? t("common.loading") : t("stats.noFundTrendData")}
-          </div>
-        ) : (
-          <>
-            {/* Summary cards */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-3">
-              <SummaryCard
-                label={t("stats.totalCost")}
-                value={formatMoney(totalCost)}
-                hint=""
-              />
-              <SummaryCard
-                label={t("stats.totalMarketValue")}
-                value={formatMoney(totalValue)}
-                hint=""
-              />
-              <SummaryCard
-                label={t("stats.floatingPnL")}
-                value={`${totalPnL >= 0 ? "+" : ""}${formatMoney(totalPnL)}`}
-                hint={totalCumInvested > 0 ? `${(totalRate * 100).toFixed(2)}%` : ""}
-                positive={totalPnL >= 0}
-              />
-              <SummaryCard
-                label={t("stats.cumNetInvested")}
-                value={formatMoney(totalCumInvested)}
-                hint=""
-              />
-            </div>
-
-            <ResponsiveContainer width="100%" height={320}>
-              <ComposedChart data={chartData} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
-                <defs>
-                  <linearGradient id="marketValueGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor={COLORS.marketValue} stopOpacity={0.18} />
-                    <stop offset="95%" stopColor={COLORS.marketValue} stopOpacity={0} />
-                  </linearGradient>
-                  <linearGradient id="cumInvestedGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor={COLORS.cumInvested} stopOpacity={0.18} />
-                    <stop offset="95%" stopColor={COLORS.cumInvested} stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                <XAxis
-                  dataKey="month"
-                  tick={{ fontSize: 11, fill: "#64748b" }}
-                  axisLine={false}
-                  tickLine={false}
-                  interval="preserveStartEnd"
-                  minTickGap={16}
-                />
-                <YAxis
-                  yAxisId="value"
-                  tick={{ fontSize: 11, fill: "#64748b" }}
-                  axisLine={false}
-                  tickLine={false}
-                  tickFormatter={compactTick}
-                />
-                {showPctAxis && (
-                  <YAxis
-                    yAxisId="pct"
-                    orientation="right"
-                    tick={{ fontSize: 11, fill: "#64748b" }}
-                    axisLine={false}
-                    tickLine={false}
-                    domain={["auto", "auto"]}
-                    tickFormatter={(v) => `${((v - 1) * 100).toFixed(0)}%`}
-                  />
-                )}
-                <Tooltip
-                  content={({ active, payload, label }) => {
-                    if (!active || !payload?.length) return null;
-                    const point = chartData.find((p) => p.month === label);
-                    const isPctKey = (key: unknown) =>
-                      key === "benchmarkPct" || key === "portfolioPct";
-                    return (
-                      <div className="bg-white border border-slate-200 rounded-lg shadow-lg p-3 text-xs min-w-[180px]">
-                        <div className="font-medium text-slate-700 mb-1">{label}</div>
-                        {payload.map((p: any, i: number) => (
-                          <div key={i} className="flex items-center gap-2">
-                            <span className="w-2 h-2 rounded-full" style={{ background: p.color }} />
-                            <span className="text-slate-500">{p.name}:</span>
-                            <span className="tabular-nums font-medium ml-auto">
-                              {isPctKey(p.dataKey)
-                                ? formatPct(p.value - 1)
-                                : formatMoney(p.value)}
-                            </span>
-                          </div>
-                        ))}
-                        {point && point.netFlow !== 0 && (
-                          <div className="mt-1.5 pt-1.5 border-t border-slate-100 text-slate-500">
-                            {t("stats.netFlowLabel")}
-                            <span className="tabular-nums font-medium ml-1">
-                              {point.netFlow >= 0 ? "+" : ""}{formatMoney(point.netFlow)}
-                            </span>
-                          </div>
-                        )}
-                        {point && (point.dividendCash ?? 0) !== 0 && (
-                          <div className="text-slate-500">
-                            {t("stats.dividendCashLabel")}
-                            <span className="tabular-nums font-medium ml-1">
-                              +{formatMoney(point.dividendCash ?? 0)}
-                            </span>
-                          </div>
-                        )}
-                        {point?.isEmpty && (
-                          <div className="mt-1 text-slate-400">{t("stats.noTradeMonth")}</div>
-                        )}
-                      </div>
-                    );
-                  }}
-                />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
-
-                {showCumInvested && (
-                  <Area
-                    yAxisId="value"
-                    type="monotone"
-                    dataKey="cumNetInvested"
-                    name={t("stats.cumNetInvested")}
-                    stroke={COLORS.cumInvested}
-                    strokeWidth={1.5}
-                    fill="url(#cumInvestedGrad)"
-                    dot={false}
-                  />
-                )}
-                {showMarketValue && (
-                  <Area
-                    yAxisId="value"
-                    type="monotone"
-                    dataKey="marketValue"
-                    name={t("stats.totalMarketValue")}
-                    stroke={COLORS.marketValue}
-                    strokeWidth={2.5}
-                    fill="url(#marketValueGrad)"
-                    dot={{ r: 2, fill: COLORS.marketValue }}
-                  />
-                )}
-                {showCost && (
-                  <Line
-                    yAxisId="value"
-                    type="monotone"
-                    dataKey="cost"
-                    name={t("stats.totalCost")}
-                    stroke={COLORS.cost}
-                    strokeWidth={1.5}
-                    strokeDasharray="4 4"
-                    dot={false}
-                  />
-                )}
-
-                {showFlow && (
-                  <Bar
-                    yAxisId="value"
-                    dataKey="netFlow"
-                    name={t("stats.monthlyNetFlow")}
-                    fill={COLORS.netFlowBuy}
-                    radius={[2, 2, 0, 0]}
-                    barSize={10}
-                  >
-                    {chartData.map((p) => (
-                      <Cell key={p.month} fill={flowColor(p.flowKind)} />
-                    ))}
-                  </Bar>
-                )}
-
-                {showPortfolioReturn && (
-                  <Line
-                    yAxisId="pct"
-                    type="monotone"
-                    dataKey="portfolioPct"
-                    name={t("stats.portfolioReturn")}
-                    stroke={COLORS.portfolioReturn}
-                    strokeWidth={2}
-                    dot={false}
-                    connectNulls={false}
-                  />
-                )}
-                {showBenchmark && benchmark.length > 0 && (
-                  <Line
-                    yAxisId="pct"
-                    type="monotone"
-                    dataKey="benchmarkPct"
-                    name={t(activeBenchmark.labelKey)}
-                    stroke={COLORS.benchmark}
-                    strokeWidth={1.5}
-                    strokeDasharray="5 3"
-                    dot={false}
-                    connectNulls
-                  />
-                )}
-              </ComposedChart>
-            </ResponsiveContainer>
-
-            <div className="text-[10px] text-slate-400 mt-1.5 px-1 space-y-0.5">
-              {showFlow && <div>{t("stats.flowLegendNote")}</div>}
-              <div>{t("stats.fundTrendNote")}</div>
-            </div>
-          </>
-        )}
+      <div className="p-3">
+      {!hasData ? (
+        <div className="h-72 flex items-center justify-center text-xs text-slate-400">
+          {loading ? t("common.loading") : t("stats.noFundTrendData")}
         </div>
+      ) : (
+        <>
+          {/* Summary cards */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-3">
+            <SummaryCard
+              label={t("stats.totalCost")}
+              value={formatMoney(totalCost)}
+              hint=""
+            />
+            <SummaryCard
+              label={t("stats.totalMarketValue")}
+              value={formatMoney(totalValue)}
+              hint=""
+            />
+            <SummaryCard
+              label={t("stats.floatingPnL")}
+              value={`${totalPnL >= 0 ? "+" : ""}${formatMoney(totalPnL)}`}
+              hint={totalCumInvested > 0 ? `${(totalRate * 100).toFixed(2)}%` : ""}
+              positive={totalPnL >= 0}
+            />
+            <SummaryCard
+              label={t("stats.cumNetInvested")}
+              value={formatMoney(totalCumInvested)}
+              hint=""
+            />
+          </div>
+
+          <ResponsiveContainer width="100%" height={320}>
+            <ComposedChart data={chartData} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+              <defs>
+                <linearGradient id="marketValueGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor={COLORS.marketValue} stopOpacity={0.18} />
+                  <stop offset="95%" stopColor={COLORS.marketValue} stopOpacity={0} />
+                </linearGradient>
+                <linearGradient id="cumInvestedGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor={COLORS.cumInvested} stopOpacity={0.18} />
+                  <stop offset="95%" stopColor={COLORS.cumInvested} stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
+              <XAxis
+                dataKey="month"
+                tick={{ fontSize: 11, fill: "#64748b" }}
+                axisLine={false}
+                tickLine={false}
+                interval="preserveStartEnd"
+                minTickGap={16}
+              />
+              <YAxis
+                yAxisId="value"
+                tick={{ fontSize: 11, fill: "#64748b" }}
+                axisLine={false}
+                tickLine={false}
+                tickFormatter={compactTick}
+              />
+              {showPctAxis && (
+                <YAxis
+                  yAxisId="pct"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: "#64748b" }}
+                  axisLine={false}
+                  tickLine={false}
+                  domain={["auto", "auto"]}
+                  tickFormatter={(v) => `${((v - 1) * 100).toFixed(0)}%`}
+                />
+              )}
+              <Tooltip
+                content={({ active, payload, label }) => {
+                  if (!active || !payload?.length) return null;
+                  const point = chartData.find((p) => p.month === label);
+                  const isPctKey = (key: unknown) =>
+                    key === "benchmarkPct" || key === "portfolioPct";
+                  return (
+                    <div className="bg-white border border-slate-200 rounded-lg shadow-lg p-3 text-xs min-w-[180px]">
+                      <div className="font-medium text-slate-700 mb-1">{label}</div>
+                      {payload.map((p: any, i: number) => (
+                        <div key={i} className="flex items-center gap-2">
+                          <span className="w-2 h-2 rounded-full" style={{ background: p.color }} />
+                          <span className="text-slate-500">{p.name}:</span>
+                          <span className="tabular-nums font-medium ml-auto">
+                            {isPctKey(p.dataKey)
+                              ? formatPct(p.value - 1)
+                              : formatMoney(p.value)}
+                          </span>
+                        </div>
+                      ))}
+                      {point && point.netFlow !== 0 && (
+                        <div className="mt-1.5 pt-1.5 border-t border-slate-100 text-slate-500">
+                          {t("stats.netFlowLabel")}
+                          <span className="tabular-nums font-medium ml-1">
+                            {point.netFlow >= 0 ? "+" : ""}{formatMoney(point.netFlow)}
+                          </span>
+                        </div>
+                      )}
+                      {point && (point.dividendCash ?? 0) !== 0 && (
+                        <div className="text-slate-500">
+                          {t("stats.dividendCashLabel")}
+                          <span className="tabular-nums font-medium ml-1">
+                            +{formatMoney(point.dividendCash ?? 0)}
+                          </span>
+                        </div>
+                      )}
+                      {point?.isEmpty && (
+                        <div className="mt-1 text-slate-400">{t("stats.noTradeMonth")}</div>
+                      )}
+                    </div>
+                  );
+                }}
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+
+              {showCumInvested && (
+                <Area
+                  yAxisId="value"
+                  type="monotone"
+                  dataKey="cumNetInvested"
+                  name={t("stats.cumNetInvested")}
+                  stroke={COLORS.cumInvested}
+                  strokeWidth={1.5}
+                  fill="url(#cumInvestedGrad)"
+                  dot={false}
+                />
+              )}
+              {showMarketValue && (
+                <Area
+                  yAxisId="value"
+                  type="monotone"
+                  dataKey="marketValue"
+                  name={t("stats.totalMarketValue")}
+                  stroke={COLORS.marketValue}
+                  strokeWidth={2.5}
+                  fill="url(#marketValueGrad)"
+                  dot={{ r: 2, fill: COLORS.marketValue }}
+                />
+              )}
+              {showCost && (
+                <Line
+                  yAxisId="value"
+                  type="monotone"
+                  dataKey="cost"
+                  name={t("stats.totalCost")}
+                  stroke={COLORS.cost}
+                  strokeWidth={1.5}
+                  strokeDasharray="4 4"
+                  dot={false}
+                />
+              )}
+
+              {showFlow && (
+                <Bar
+                  yAxisId="value"
+                  dataKey="netFlow"
+                  name={t("stats.monthlyNetFlow")}
+                  fill={COLORS.netFlowBuy}
+                  radius={[2, 2, 0, 0]}
+                  barSize={10}
+                >
+                  {chartData.map((p) => (
+                    <Cell key={p.month} fill={flowColor(p.flowKind)} />
+                  ))}
+                </Bar>
+              )}
+
+              {showPortfolioReturn && (
+                <Line
+                  yAxisId="pct"
+                  type="monotone"
+                  dataKey="portfolioPct"
+                  name={t("stats.portfolioReturn")}
+                  stroke={COLORS.portfolioReturn}
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls={false}
+                />
+              )}
+              {showBenchmark && benchmark.length > 0 && (
+                <Line
+                  yAxisId="pct"
+                  type="monotone"
+                  dataKey="benchmarkPct"
+                  name={t(activeBenchmark.labelKey)}
+                  stroke={COLORS.benchmark}
+                  strokeWidth={1.5}
+                  strokeDasharray="5 3"
+                  dot={false}
+                  connectNulls
+                />
+              )}
+            </ComposedChart>
+          </ResponsiveContainer>
+
+          <div className="text-[10px] text-slate-400 mt-1.5 px-1 space-y-0.5">
+            {showFlow && <div>{t("stats.flowLegendNote")}</div>}
+            <div>{t("stats.fundTrendNote")}</div>
+          </div>
+        </>
       )}
+      </div>
     </div>
   );
 }

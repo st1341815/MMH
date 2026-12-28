@@ -10,6 +10,7 @@ import { FundScheduledTaskCreateButton, FundScheduledTasksPanel, type RelatedSch
 import { RegularInvestForm } from "@/components/RegularInvestForm";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { useI18n } from "@/lib/i18n";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 import { SmartSelect, type SmartSelectOption } from "@/components/SmartSelect";
 import { todayDateLocalYmd } from "@/lib/date-utils";
 
@@ -139,6 +140,8 @@ function planToEditData(plan: RelatedScheduledTask) {
 
 export function FundProfileSettingsClient({ account, profile, backHref, onClose, modal = false, fundCompanyOptions = [], onDirtyChange, confirmDayRows, feeRateRows, onProfileSaved, onConfirmDaysSaved, onFeeRatesSaved, preloadedPlans, investmentAccounts, cashAccounts, investmentAccountSSOptions, cashAccountSSOptions, onEditPlanOpenChange }: FundProfileSettingsClientProps) {
   const { t } = useI18n();
+  // 功能开关：计划任务是否开着（关掉后「计划任务」区块不出现）。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
   const isMoneyFund = account.investProductType === "money";
   const [form, setForm] = useState<ProfileForm>(() => toForm(profile));
   const [dirtyFields, setDirtyFields] = useState<Set<keyof ProfileForm>>(() => new Set());
@@ -394,22 +397,25 @@ export function FundProfileSettingsClient({ account, profile, backHref, onClose,
               </div>
             </>
           )}
-          <div className={isMoneyFund ? "p-2.5" : "border-t border-slate-100 p-2.5 pt-2"}>
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-slate-700">
-                <CalendarClock className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
-                <span className="truncate">{t("fundSettings.scheduledTaskSection")}</span>
+          {/* 计划任务开关（2026-12-27）：关掉后整个「计划任务」区块不渲染（含新建按钮）。 */}
+          {scheduledTasksEnabled ? (
+            <div className={isMoneyFund ? "p-2.5" : "border-t border-slate-100 p-2.5 pt-2"}>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <CalendarClock className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                  <span className="truncate">{t("fundSettings.scheduledTaskSection")}</span>
+                </div>
+                <FundScheduledTaskCreateButton onCreate={() => setCreatePlanOpen(true)} />
               </div>
-              <FundScheduledTaskCreateButton onCreate={() => setCreatePlanOpen(true)} />
+              <FundScheduledTasksPanel
+                accountId={account.id}
+                fundCode={profile.fundCode}
+                preloadedPlans={preloadedPlans}
+                reloadToken={scheduledReloadToken}
+                onEdit={setEditPlan}
+              />
             </div>
-            <FundScheduledTasksPanel
-              accountId={account.id}
-              fundCode={profile.fundCode}
-              preloadedPlans={preloadedPlans}
-              reloadToken={scheduledReloadToken}
-              onEdit={setEditPlan}
-            />
-          </div>
+          ) : null}
         </section>
       </div>
       </div>

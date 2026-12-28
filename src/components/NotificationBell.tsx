@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 
 import { useI18n } from "@/lib/i18n";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 import { formatCurrencyMoney } from "@/lib/format";
 import { FINANCE_DATA_CHANGED_EVENT, dispatchFinanceDataChanged } from "@/lib/client/refresh";
 import { APP_PREFS_EVENT, getAccountLabelFieldsPreference } from "@/lib/client/appPreferences";
@@ -207,6 +208,8 @@ function serverReceiptNotification(receipt: ExecutionReceipt | null): Notificati
 
 export function NotificationBell({ collapsed }: { collapsed: boolean }) {
   const { t } = useI18n();
+  // 功能开关（2026-12-27）：计划任务关掉后，指向 /regular-invest 的链接不再渲染。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
   const anchorRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const lastLoadedAtRef = useRef(0);
@@ -663,7 +666,7 @@ export function NotificationBell({ collapsed }: { collapsed: boolean }) {
                     <ReminderRow key={item.id} item={item} onMarkRead={() => markRead(note)} />
                   ))}
                 </ul>
-                {overdueUnread.length > OVERDUE_RENDER_LIMIT ? (
+                {overdueUnread.length > OVERDUE_RENDER_LIMIT && scheduledTasksEnabled ? (
                   <Link
                     href="/regular-invest"
                     onClick={() => setOpen(false)}
@@ -704,14 +707,16 @@ export function NotificationBell({ collapsed }: { collapsed: boolean }) {
         )}
       </div>
 
-      <Link
-        href="/regular-invest"
-        onClick={() => setOpen(false)}
-        className="flex shrink-0 items-center gap-1.5 border-t border-slate-100 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
-      >
-        <CalendarClock size={13} />
-        {t("notification.reminder.viewAll")}
-      </Link>
+      {scheduledTasksEnabled ? (
+        <Link
+          href="/regular-invest"
+          onClick={() => setOpen(false)}
+          className="flex shrink-0 items-center gap-1.5 border-t border-slate-100 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
+        >
+          <CalendarClock size={13} />
+          {t("notification.reminder.viewAll")}
+        </Link>
+      ) : null}
     </div>
   );
 
@@ -1008,6 +1013,8 @@ function ReceiptBreakdown({ groups }: { groups: ExecutionReceiptGroup[] }) {
 
 function ReminderRow({ item, onMarkRead }: { item: ReminderItem; onMarkRead: () => void }) {
   const { t } = useI18n();
+  // 计划任务关掉后，「强制生成」这个计划任务专属按钮不再出现（点了也只会 403）。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
   const [forcing, setForcing] = useState(false);
   const [forceError, setForceError] = useState<string | null>(null);
   const urgency = reminderUrgency(item.daysUntil);
@@ -1127,7 +1134,7 @@ function ReminderRow({ item, onMarkRead }: { item: ReminderItem; onMarkRead: () 
         </div>
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
-        {blocked ? (
+        {blocked && scheduledTasksEnabled ? (
           <button
             type="button"
             onClick={() => void handleForceExecute()}

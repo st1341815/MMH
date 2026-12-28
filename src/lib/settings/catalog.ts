@@ -1,4 +1,5 @@
 import rawCatalog from "../../../shared/settings/catalog.json";
+import { isFeatureToggleKey, type FeatureToggleState } from "../feature-toggles-shared";
 import { matchesPinyinInitials } from "../pinyin-initials";
 
 export type SettingsSurface = "web" | "android";
@@ -73,7 +74,33 @@ export function getSettingsItemsForSurface(surface: SettingsSurface, revealHidde
 }
 
 /**
- * Match a settings entry against a free-text query. Only the entry name is
+ * 去掉「功能开关已关闭」的设置目录条目（2026-12-27 二次改）。
+ *
+ * 这四条的 catalog id 与功能开关 key 同名（ai / mcp / fund-api / stock-api），
+ * 关掉后整个条目不再出现在设置首页、设置左侧导航与齿轮下拉里——用户要求
+ * 「页面也进行隐藏，不再显示关联页面和按钮」。
+ *
+ * 开关本身不在这里：它在「设置 → 个性化设置 → 功能开关」分组里，永远列着。
+ */
+export function omitDisabledFeatureItems<T extends { id: string }>(
+  items: T[],
+  toggles: FeatureToggleState,
+): T[] {
+  return items.filter((item) => !(isFeatureToggleKey(item.id) && !toggles[item.id]));
+}
+
+/** 分组版：逐组过滤条目，空组一并丢掉。 */
+export function omitDisabledFeatureGroups<G extends { items: Array<{ id: string }> }>(
+  groups: G[],
+  toggles: FeatureToggleState,
+): G[] {
+  return groups
+    .map((group) => ({ ...group, items: omitDisabledFeatureItems(group.items, toggles) }))
+    .filter((group) => group.items.length > 0);
+}
+
+/**
+ * 匹配一个设置条目和自由文本查询。 Only the entry name is
  * matched: descriptions and group headings are deliberately ignored, so a
  * word like "优先级" that only appears in a description finds nothing.
  * Multiple whitespace-separated tokens must all appear in the label (AND

@@ -16,6 +16,7 @@ import {
   verifyVerifiedSessionValue,
 } from "@/lib/server/session-cookies";
 import { resolveSessionUser } from "@/lib/server/session-user";
+import { FEATURE_LABELS, getDisabledFeatureForApiPath } from "@/lib/server/feature-toggles";
 // [FORK] 操作日志：写请求统一落一条记录（设置 → 系统与维护 → 操作日志）
 import {
   AUTOMATION_USERNAME,
@@ -458,6 +459,26 @@ export async function proxy(req: NextRequest) {
       }
     }
     logWriteRequest(req, logIdentity);
+    // [FORK] 功能开关拦截（2026-12-27）：AI / MCP / 基金 API / 股票行情 API 在设置里被关掉后，
+    // 对应接口直接 403——只藏入口不算关，收藏了网址照样能用。
+    //
+    // 放在这里（会话已验证、写权限已确认之后）：让「未登录」优先于「功能已关闭」，
+    // 用户该看到的是登录提示，不是功能提示。
+    //
+    // 例外：开关自己的接口永远放行。否则关掉之后就无法再打开，只能改库。
+    if (pathname !== "/api/v1/settings/feature-toggles") {
+      const disabledFeature = await getDisabledFeatureForApiPath(pathname);
+      if (disabledFeature) {
+        return NextResponse.json(
+          {
+            ok: false,
+            code: "FEATURE_DISABLED",
+            error: `${FEATURE_LABELS[disabledFeature]} 已在「系统设置」中关闭，需要时请重新开启。`,
+          },
+          { status: 403 },
+        );
+      }
+    }
     return nextWithCorrectedHousehold(logIdentity.householdId);
   }
 

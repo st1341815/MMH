@@ -17,6 +17,7 @@ import { allocateBuyFailedRefunds, getConfirmedBuyAmount } from "@/lib/fund/refu
 import { getFundProfileNameMap, normalizeFundDisplayName } from "@/lib/fund/fundProfile";
 import { withFundDateRules } from "@/lib/fund/confirmDays";
 import { RegularInvestClient, type CreditInstallmentPlanView } from "./RegularInvestClient";
+import { requireFeature } from "@/components/settings/FeatureDisabledGuard";
 import { buildCreditCardInstallmentSchedule, creditInstallmentAnnualizedRate } from "@/lib/credit/installment";
 import { materializeDueInstallmentPayments } from "@/lib/server/credit-card-installment";
 import { MobileRegularInvest } from "@/components/mobile/MobileRegularInvest";
@@ -117,7 +118,13 @@ function recordMatchesTask(taskType: string, entry: { source: string | null }) {
   return recordMatchesRegularInvestPlan(taskType, entry);
 }
 
+// 功能开关（2026-12-27）：计划任务在「个性化设置 → 功能开关」里关掉后，本页面不再显示
+// （notFound），顶栏/抽屉/通知里的入口也在各处隐藏。开关是部署级的，重开即恢复。
 export default async function RegularInvestPage() {
+  return requireFeature("scheduled-tasks", () => <RegularInvestContent />);
+}
+
+async function RegularInvestContent() {
   const { hidFilter, householdId } = await getHouseholdScope();
   const t = await getServerT();
   const accountLabelFields = await getServerAccountLabelFields();

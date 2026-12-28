@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import type { OverviewDashboardProps } from "@/components/OverviewDashboard";
+import { CashflowHeatmapCard } from "@/components/CashflowHeatmapCard";
 import { OverviewCashFlowAssetPanel } from "@/components/OverviewCashFlowAssetPanel";
 import { formatMoneyYuan, formatPercent } from "@/lib/format";
 import { pnlClassFromRedUp } from "@/lib/client/colors";
@@ -76,9 +77,12 @@ export function MobileOverviewDashboard({
   fixedAssetFloatingPnL,
   fixedAssetFloatingPnLRate,
   missingFxCurrencies = [],
+  baseCurrency = "CNY",
+  cashflowYear,
   isRedUp,
 }: OverviewDashboardProps) {
   const { t } = useI18n();
+  const heatmapYear = cashflowYear ?? new Date().getFullYear();
   const [showAmounts, setShowAmounts] = useState(true);
   const totals = { ...ZERO_TOTALS, ...(accountTypeTotals ?? {}) };
   const investMarketValue = investmentMarketValue ?? totals.investmentMarketValue;
@@ -170,6 +174,11 @@ export function MobileOverviewDashboard({
             </div>
           </section>
         ) : null}
+
+        {/* 收支热力图：位置固定在「资金账户」磁贴上方（与桌面端一致）。 */}
+        <section className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
+          <CashflowHeatmapCard defaultYear={heatmapYear} baseCurrency={baseCurrency} variant="mobile" />
+        </section>
 
         <section className="grid grid-cols-2 gap-2">
           <Link href="/accounts" className="rounded-2xl bg-white p-3 shadow-sm ring-1 ring-slate-200 active:bg-slate-50">

@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 import { ModalLayer } from "@/components/ModalLayer";
 
 import { useState, useEffect } from "react";
@@ -41,6 +42,8 @@ function isReadScope(key: AccessKey) {
  */
 export function AccessKeySettingsPanel({ showHeader = true }: { showHeader?: boolean }) {
   const { t } = useI18n();
+  // 功能开关（2026-12-27）：「MCP 接入说明」关掉后，这个跳转按钮也不出现。
+  const mcpEnabled = useFeatureEnabled("mcp");
   const [keys, setKeys] = useState<AccessKey[]>([]);
   const [showModal, setShowModal] = useState(false);
   const [name, setName] = useState("");
@@ -109,9 +112,11 @@ export function AccessKeySettingsPanel({ showHeader = true }: { showHeader?: boo
           description={t("settings.externalApiKeys.description")}
           count={keys.length}
           actions={
-            <Link href="/settings/mcp" className="secondary-button h-8 px-2.5 text-xs">
-              {t("settings.mcp")}
-            </Link>
+            mcpEnabled ? (
+              <Link href="/settings/mcp" className="secondary-button h-8 px-2.5 text-xs">
+                {t("settings.mcp")}
+              </Link>
+            ) : undefined
           }
         />
       ) : null}

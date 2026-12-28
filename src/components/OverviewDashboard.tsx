@@ -11,6 +11,7 @@ import {
 
 import type { MonthlyCashFlowItem } from "@/components/MonthlyCashFlowChart";
 import { OverviewCashFlowAssetPanel, type OverviewAssetLevelRow, type OverviewInvestPnLRow } from "@/components/OverviewCashFlowAssetPanel";
+import { CashflowHeatmapCard } from "@/components/CashflowHeatmapCard";
 import { formatCurrencyMoney, formatMoney, formatMoneyYuan, formatPercent } from "@/lib/format";
 import { pnlClassFromRedUp } from "@/lib/client/colors";
 import { InsuranceOverviewCard, type InsuranceOverview } from "@/components/InsuranceOverviewCard";
@@ -149,6 +150,8 @@ export type OverviewDashboardProps = {
   insuranceOverview?: InsuranceOverview | null;
   baseCurrency?: string;
   missingFxCurrencies?: string[];
+  /** 「收支热力图」默认展示的年份（账簿业务时区的当年）。 */
+  cashflowYear?: number;
   isRedUp: boolean;
 };
 
@@ -260,8 +263,10 @@ export function OverviewDashboard({
   insuranceOverview,
   baseCurrency = "CNY",
   missingFxCurrencies = [],
+  cashflowYear,
   isRedUp,
 }: OverviewDashboardProps) {
+  const heatmapYear = cashflowYear ?? new Date().getFullYear();
   const totals: AccountTypeTotals = { ...ZERO_TOTALS, ...(accountTypeTotals ?? {}) };
   const { t } = useI18n();
   const investMarketValue = investmentMarketValue ?? totals.investmentMarketValue;
@@ -362,6 +367,7 @@ export function OverviewDashboard({
         insuranceOverview={insuranceOverview}
         baseCurrency={baseCurrency}
         missingFxCurrencies={missingFxCurrencies}
+        cashflowYear={heatmapYear}
         isRedUp={isRedUp}
       />
     </div>
@@ -416,6 +422,11 @@ export function OverviewDashboard({
             isRedUp={isRedUp}
           />
         ) : null}
+
+        {/* 收支热力图：整宽一张卡，位置固定在「资金账户」模块上方（2026-12-27 用户要求）。 */}
+        <section className="panel-surface overflow-hidden">
+          <CashflowHeatmapCard defaultYear={heatmapYear} baseCurrency={baseCurrency} />
+        </section>
 
         <section className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {showInvestmentOverview ? (

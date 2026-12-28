@@ -1,6 +1,7 @@
 import Image from "next/image";
 import type { CSSProperties } from "react";
 import { withBasePath } from "@/lib/base-path";
+import { BRAND_NAME } from "@/lib/brand";
 
 type MmhLogoProps = {
   className?: string;
@@ -32,7 +33,7 @@ export function MmhLogo({
 
   if (!showWordmark) {
     return (
-      <span className={className} style={style} aria-label="MoneyMoneyHome">
+      <span className={className} style={style} aria-label={BRAND_NAME}>
         {mark}
       </span>
     );
@@ -42,7 +43,7 @@ export function MmhLogo({
     <span className={`inline-flex min-w-0 items-center gap-2 ${className ?? ""}`} style={style}>
       {mark}
       <span className="min-w-0 leading-tight">
-        <span className="block truncate text-sm font-semibold tracking-normal text-slate-900">MoneyMoneyHome</span>
+        <span className="block truncate text-sm font-semibold tracking-normal text-slate-900">{BRAND_NAME}</span>
         <span className="block truncate text-[10px] font-medium uppercase tracking-normal text-slate-400">Family Finance</span>
       </span>
     </span>

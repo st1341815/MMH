@@ -262,7 +262,7 @@ type FxConverter = {
  * the household FX rate. When a rate is missing the amount is reported as `null` and kept
  * out of the totals instead of being silently treated as if 1 unit equalled 1 unit.
  */
-async function buildFxConverter(householdId: string, currencies: Iterable<string | null | undefined>): Promise<FxConverter> {
+export async function buildFxConverter(householdId: string, currencies: Iterable<string | null | undefined>): Promise<FxConverter> {
   const baseCurrency = await getHouseholdBaseCurrency(householdId);
   const sources = Array.from(new Set(Array.from(currencies).map((currency) => normalizeCurrency(currency))));
   const rateRows = await Promise.all(

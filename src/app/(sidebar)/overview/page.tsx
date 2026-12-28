@@ -3,6 +3,8 @@ import { cookies } from "next/headers";
 import { OverviewDashboard } from "@/components/OverviewDashboard";
 import { MobileTransactionForm } from "@/components/mobile/MobileTransactionForm";
 import { normalizeCreditCardLabelTemplate } from "@/lib/account-display";
+import { todayDateBusinessYmd } from "@/lib/date-utils";
+import { resolveHouseholdTimeZone } from "@/lib/server/business-time-zone";
 import { getHouseholdScope } from "@/lib/server/household-scope";
 import { ACCOUNT_LABEL_FIELDS_COOKIE, accountLabelFieldsFromCookieValue } from "@/lib/server/account-label-fields";
 import { getServerDisplayLanguage } from "@/lib/server/i18n";
@@ -24,6 +26,9 @@ export default async function OverviewPage() {
     cookieStore.get("mmh_credit_card_label_template")?.value,
     creditCardLabelMode,
   );
+  // 「收支热力图」默认年份 = 账簿业务时区的当年（与「本月收入 / 支出」同一套时区口径）。
+  const businessToday = todayDateBusinessYmd(await resolveHouseholdTimeZone(ctx.hidFilter.householdId));
+  const cashflowYear = Number(businessToday.slice(0, 4));
   const [summary, insuranceOverview, accounts, categories] = await Promise.all([
     computeOverviewSummary(ctx, creditCardLabelTemplate, language, { accountLabelFields }),
     computeInsuranceOverviewSummary(ctx),
@@ -82,6 +87,7 @@ export default async function OverviewPage() {
       insuranceOverview={insuranceOverview}
       baseCurrency={summary.baseCurrency}
       missingFxCurrencies={summary.missingFxCurrencies}
+      cashflowYear={cashflowYear}
       isRedUp={isRedUp}
     />
     <div className="desktop:hidden">

@@ -38,4 +38,9 @@ export const DISPLAY_SETTING_SEARCH_ENTRIES: DisplaySettingSearchEntry[] = [
   { id: "dateFormat", titleKey: "settings.display.dateFormat", descKey: "settings.display.dateFormatDesc" },
   { id: "accountFormat", titleKey: "settings.display.accountFormat", descKey: "settings.display.accountFormatDesc" },
   { id: "balanceGuard", titleKey: "settings.scheduledTasks.balanceGuard", descKey: "settings.scheduledTasks.balanceGuardDesc" },
+  { id: "feature-ai", titleKey: "settings.aiModels", descKey: "settings.featureToggleHint" },
+  { id: "feature-mcp", titleKey: "settings.mcp", descKey: "settings.featureToggleHint" },
+  { id: "feature-fund-api", titleKey: "settings.fundApi", descKey: "settings.featureToggleHint" },
+  { id: "feature-stock-api", titleKey: "settings.stockApi", descKey: "settings.featureToggleHint" },
+  { id: "feature-scheduled-tasks", titleKey: "nav.scheduledTasks", descKey: "settings.featureToggleHint" },
 ];

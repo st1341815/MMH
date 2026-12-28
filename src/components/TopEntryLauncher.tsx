@@ -2,6 +2,7 @@
 
 import { UnifiedEntryLauncher } from "@/components/UnifiedEntryLauncher";
 import { useI18n } from "@/lib/i18n";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 
 /**
  * ⚠️ 这不是用户说的「胶囊菜单」。用户口径的「胶囊菜单」= 视图右上角的快捷记账入口，
@@ -29,6 +30,8 @@ export function TopEntryLauncher({
     | "regular-task";
 }) {
   const { t } = useI18n();
+  // 计划任务开关（2026-12-27）：关掉后「计划任务」这条入口不出现。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
   return (
     <UnifiedEntryLauncher
       defaultAction={defaultAction}
@@ -60,7 +63,7 @@ export function TopEntryLauncher({
         { key: "deposit-redeem", label: t("detailView.depositWithdraw") },
         { key: "insurance", label: t("sidebar.section.insurance") },
         { key: "settlement", label: t("liabilityTx.borrowRepay") },
-        { key: "regular-task", label: t("nav.scheduledTasks") },
+        ...(scheduledTasksEnabled ? [{ key: "regular-task" as const, label: t("nav.scheduledTasks") }] : []),
       ]}
       context={{}}
     />

@@ -9,7 +9,7 @@ import { withBasePath } from "@/lib/base-path";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: withBasePath("/"),
-    name: "MoneyMoneyHome",
+    name: "ONE记账",
     short_name: "MMH",
     description: "Local-first family finance system",
     lang: "zh-CN",

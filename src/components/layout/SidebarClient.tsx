@@ -28,6 +28,7 @@ import {
 import { MmhLogo } from "@/components/MmhLogo";
 import { useHintTrigger, type HintItem } from "@/components/HintLayer";
 import { withBasePath, withoutBasePath } from "@/lib/base-path";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 import { LedgerSwitcher } from "../LedgerSwitcher";
 import { NewLedgerSetupCheck } from "../NewLedgerSetupCheck";
 import { DailyTaskCheck } from "../DailyTaskCheck";
@@ -540,11 +541,19 @@ export function SidebarClient({
   isRedUp,
   user,
   initialPreferences,
+  containerClassName,
 }: {
   items: AccountItem[];
   household: { id: string; name: string; baseCurrency?: string | null } | null;
   isRedUp: boolean;
   user: { id: string; name: string; role: string } | null;
+  /**
+   * 展开态的容器类名（2026-12-27）。
+   * 默认是原来那套「常驻侧栏」样式（w-72 + h-screen + 右边框）；
+   * 放进顶栏方案的抽屉里时传抽屉自己的类名，让它是满高、无右边框、宽度由抽屉给。
+   * 只换外壳，内部逻辑（账户树、余额、筛选、分组、偏好）一行不动。
+   */
+  containerClassName?: string;
   initialPreferences?: {
     sidebarOwnerFilter: string;
     sidebarHideZero: boolean;
@@ -654,6 +663,8 @@ export function SidebarClient({
     return items.some(visit);
   }, [items]);
   const reimbursementEntryVisible = showReimbursements && hasReimbursableAccounts;
+  // 计划任务开关（2026-12-27）：关掉后抽屉里那两个入口（收起态图标 / 展开态行）一起不渲染。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
   const [accountFilterOpen, setAccountFilterOpen] = useState(false);
   const [accountFilterText, setAccountFilterText] = useState("");
   const accountFilterQuery = accountFilterText.trim().toLowerCase();
@@ -1729,7 +1740,14 @@ export function SidebarClient({
     </div>
   ) : null;
 
-  if (sidebarCollapsed) {
+  /**
+   * 抽屉模式（2026-12-27 方案 3）：账户树放进了顶栏抽屉里。
+   * 抽屉有自己的开合方式（点遮罩 / 按 Esc / 再点菜单键），侧栏自己那套「收起成
+   * 56px 图标条」在抽屉里没有意义——收起来只会剩一片空白，所以强制展开并隐藏收起键。
+   */
+  const inDrawer = containerClassName != null;
+
+  if (sidebarCollapsed && !inDrawer) {
     return (
       <>
         <aside className="flex h-screen w-16 shrink-0 flex-col items-center overflow-hidden border-r border-slate-200/80 bg-white/84 px-2 py-3 backdrop-blur-xl transition-[width] duration-200">
@@ -1779,13 +1797,15 @@ export function SidebarClient({
             <LayoutDashboard size={18} />
           </Link>
           {showAllCashEntries ? (
-            <Link href="/?view=allcash" onClick={(event) => handleAllCashClick(event, "/?view=allcash")} className={collapsedNavCls(pathname === "/" && selectedView === "allcash")} {...hintProps("sidebar:collapsed-allcash", t("nav.allCashEntries"))}>
+            <Link href="/?view=allcash" onClick={(event) => handleAllCashClick(event, "/?view=allcash")} className={collapsedNavCls(pathname === "/" && selectedView === "allcash")} {...hintProps("sidebar:collapsed-allcash", t("nav.allCashEntriesShort"))}>
               <List size={18} />
             </Link>
           ) : null}
-          <Link href="/regular-invest" className={collapsedNavCls(pathname.startsWith("/regular-invest"))} {...hintProps("sidebar:collapsed-scheduled", t("nav.scheduledTasks"))}>
-            <CalendarClock size={18} />
-          </Link>
+          {scheduledTasksEnabled ? (
+            <Link href="/regular-invest" className={collapsedNavCls(pathname.startsWith("/regular-invest"))} {...hintProps("sidebar:collapsed-scheduled", t("nav.scheduledTasks"))}>
+              <CalendarClock size={18} />
+            </Link>
+          ) : null}
           <Link href="/reports" className={collapsedNavCls(pathname.startsWith("/reports"))} {...hintProps("sidebar:collapsed-reports", t("nav.reports"))}>
             <Table2 size={18} />
           </Link>
@@ -1830,7 +1850,7 @@ export function SidebarClient({
 
   return (
     <>
-    <aside className="flex h-screen w-72 shrink-0 flex-col overflow-hidden border-r border-slate-200/80 bg-white/84 backdrop-blur-xl transition-[width] duration-200">
+    <aside className={containerClassName ?? "flex h-screen w-72 shrink-0 flex-col overflow-hidden border-r border-slate-200/80 bg-white/84 backdrop-blur-xl transition-[width] duration-200"}>
       {/* Fixed Header */}
       <div className="shrink-0 px-4 pb-2 pt-4">
         <div className="flex items-center gap-1">
@@ -1869,13 +1889,16 @@ export function SidebarClient({
           </div>
           <div className="ml-auto flex items-center justify-end gap-1">
             <LanguageSwitcher />
-            <button
-              onClick={toggleSidebarCollapsed}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
-              {...hintProps("sidebar:collapse", t("common.collapse"))}
-            >
-              <PanelLeftClose size={18} />
-            </button>
+            {/* 抽屉模式没有「收起」这回事：关抽屉请点遮罩 / 按 Esc / 再点顶栏菜单键。 */}
+            {inDrawer ? null : (
+              <button
+                onClick={toggleSidebarCollapsed}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                {...hintProps("sidebar:collapse", t("common.collapse"))}
+              >
+                <PanelLeftClose size={18} />
+              </button>
+            )}
           </div>
         </div>
         <LedgerSwitcher
@@ -1897,13 +1920,15 @@ export function SidebarClient({
             {showAllCashEntries ? (
               <Link href="/?view=allcash" onClick={(event) => handleAllCashClick(event, "/?view=allcash")} className={navItemCls("/?view=allcash", pathname === "/" && selectedView === "allcash")}>
                 <List size={18} />
-                <span className="font-medium">{t("nav.allCashEntries")}</span>
+                <span className="font-medium">{t("nav.allCashEntriesShort")}</span>
               </Link>
             ) : null}
-            <Link href="/regular-invest" className={navItemCls("/regular-invest")}>
-              <CalendarClock size={18} />
-              <span className="font-medium">{t("nav.scheduledTasks")}</span>
-            </Link>
+            {scheduledTasksEnabled ? (
+              <Link href="/regular-invest" className={navItemCls("/regular-invest")}>
+                <CalendarClock size={18} />
+                <span className="font-medium">{t("nav.scheduledTasks")}</span>
+              </Link>
+            ) : null}
             <Link href="/reports" className={navItemCls("/reports")}>
               <Table2 size={18} />
               <span className="font-medium">{t("nav.reports")}</span>

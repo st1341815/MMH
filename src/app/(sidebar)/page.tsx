@@ -1,8 +1,10 @@
 import { redirect } from "next/navigation";
+import Link from "next/link";
 // 名字不能叫 dynamic：本文件底部导出了路由段配置 `export const dynamic`。
 import nextDynamic from "next/dynamic";
 import { prisma } from "@/lib/db/prisma";
 import { getRequestTimeZone } from "@/lib/server/business-time-zone";
+import { getFeatureToggles } from "@/lib/server/feature-toggles";
 import { connection } from "next/server";
 import { cookies } from "next/headers";
 import { AccountKind,   TransactionType, FundSubtype, RegularInvestStatus } from "@prisma/client";
@@ -435,6 +437,8 @@ export default async function Home({
   }>;
 }) {
   const t = await getServerT();
+  // 功能开关（2026-12-27）：计划任务关掉后，记账入口里那条「计划任务」不再出现。
+  const featureToggles = await getFeatureToggles();
   const params = await searchParams;
   await connection();
   // 2026-10-06 口径定版：视图参数值 debt → liability，旧值 view=debt 永久保留为别名。
@@ -1380,6 +1384,40 @@ export default async function Home({
       allowForeignCurrency: a.allowForeignCurrency !== false,
     };
   });
+  // 「全部收支」视图页头的「金额汇总」：全部在用资金账户的余额合计（折本位币）。
+  // 聚合父账户排除在外（子账户已计入，加上去就是双计）；信用卡在上面的
+  // accountDisplayValueById 里一律记 0，所以这里也不会把欠款混进来。
+  const allCashHeaderTotalValue = isAllCashView
+    ? accounts
+        .filter((account) => isCashLedgerAccount(account) && account.isAggregate !== true)
+        .reduce((sum, account) => sum + (convertedAccountValueById.get(account.id) ?? 0), 0)
+    : 0;
+  // 顶部二级菜单：两处（「全部收支」视图 / 某只资金账户的明细视图）必须是同一条菜单、
+  // 同一套样式——最前面固定是「全部收支」链接项，后面跟在用资金账号的胶囊链接
+  // （2026-12-27 用户要求：统一为「点账号后」那套样式，且首项为「全部收支」）。
+  const headerCashStripVisible = isAllCashView || (!!selectedAccount && isCashLedgerAccount(selectedAccount));
+  const headerCashAccountLinks = headerCashStripVisible
+    ? [
+        {
+          id: "__allcash__",
+          name: "allcash",
+          href: "/?view=allcash",
+          label: t("detail.allCashHeaderTitle"),
+        },
+        ...accounts
+          .filter((item) => item.isActive && isCashLedgerAccount(item) && item.isAggregate !== true && item.name !== "未指定账户")
+          .map((item) => ({
+            id: item.id,
+            name: item.name,
+            href: `/?${new URLSearchParams({
+              accountId: item.id,
+              view: item.kind === AccountKind.bank_credit ? "bill" : "detail",
+            }).toString()}`,
+            label: accountOptions.find((option) => option.id === item.id)?.label ?? item.name,
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN")),
+      ]
+    : [];
 
   // Build hierarchical SmartSelect options: grouped by AccountGroup (isHeader),
   // ungrouped accounts shown flat with institution as subLabel
@@ -3271,8 +3309,17 @@ export default async function Home({
                   account={selectedAccountEditData}
                   accountLabel={selectedAccountLabel || selectedAccountEditData.name}
                 />
+              ) : isAllCashView ? (
+                <>
+                  <span className="page-title">{t("detail.allCashDetailHeaderTitle")}</span>
+                  <span className={`tabular-nums font-semibold ${pnlCls(allCashHeaderTotalValue)}`}>
+                    {formatCurrencyMoney(allCashHeaderTotalValue, baseCurrency)}
+                  </span>
+                </>
               ) : (
-                <span className="page-title">{selectedAccountLabel || t("statistics.allAccounts")}</span>
+                <span className="page-title">
+                  {selectedAccountLabel || t("statistics.allAccounts")}
+                </span>
               )}
               {view === "liability" ? (
                 <span className={`tabular-nums font-semibold ${pnlCls(liabilityDisplaySummaryValue)}`}>
@@ -3283,7 +3330,9 @@ export default async function Home({
                   {formatCurrencyMoney(investpropertyFilteredData.totalMarketValue, selectedAccountCurrency)}
                 </span>
               ) : !selectedAccount ? (
-                <LiveAccountBalance mode="total" initialValue={totalNetWorthValue} isRedUp={isRedUp} baseCurrency={baseCurrency} />
+                isAllCashView ? null : (
+                  <LiveAccountBalance mode="total" initialValue={totalNetWorthValue} isRedUp={isRedUp} baseCurrency={baseCurrency} />
+                )
               ) : showDerivedViewHeaderAmount ? (
                 <span className={`tabular-nums font-semibold ${pnlCls(selectedViewHeaderAmount)}`}>{formatCurrencyMoney(selectedViewHeaderAmount, selectedAccountCurrency)}</span>
               ) : (
@@ -3298,6 +3347,20 @@ export default async function Home({
                   accountDisplayMode="original"
                 />
               )}
+              {headerCashStripVisible ? (
+                <span className="flex min-w-0 flex-wrap items-center gap-2">
+                  {headerCashAccountLinks.map((item) => (
+                    <Link
+                      key={item.id}
+                      href={item.href}
+                      scroll={false}
+                      className="inline-flex h-7 items-center rounded-full border border-slate-200 bg-white px-2.5 text-xs text-slate-600 transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+                    >
+                      {item.label}
+                    </Link>
+                  ))}
+                </span>
+              ) : null}
               {view === "deposit" && selectedAccount && Math.abs(depositNonCertificateAmount) > 0.005 ? (
                 <span
                   className="text-xs text-amber-700"
@@ -3524,7 +3587,9 @@ export default async function Home({
                       },
                     ],
                   },
-                  { key: "regular-task", label: t("entry.kind.regularTask") },
+                  ...(featureToggles["scheduled-tasks"]
+                    ? [{ key: "regular-task" as const, label: t("entry.kind.regularTask") }]
+                    : []),
                 ]}
               />
               <>

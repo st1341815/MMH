@@ -1,0 +1,51 @@
+# 顶栏方案（方案 3）部署镜像 —— 以现网镜像为底座，只覆盖本次构建产物。
+#
+# 为什么不直接用仓库根目录的 Dockerfile：
+#   那个 Dockerfile 是为「对外发布的增量镜像」设计的——底座固定为 ghcr 上的 0.1.81，
+#   应用文件按 sha1 分 96 个桶，目标是让国内用户每次只下几 MB。代价是必须能拉到
+#   ghcr 上的底座镜像。本次是内网部署，本机没有那个底座。
+#
+#   这里改用「现网同一份源码构建出的镜像」当底座，只替换真正变化的运行时产物。
+#
+# 容器布局（实测 docker exec mmh-app ls /app）：
+#   data  docker-entrypoint.sh  node_modules  package.json  prisma
+#   prisma.config.ts  public  relay  server.js  shared  src  .next
+#
+#   其中 server.js / node_modules / src / shared / relay / package.json 来自 Next 的
+#   standalone 产物（`next build` 的 .next/standalone/），data / docker-entrypoint.sh /
+#   prisma / public 由镜像自身提供。
+#
+# ⚠️ server.js 必须一起换：Next standalone 把构建时的 nextConfig（含 outputFileTracingRoot、
+#    distDir）内联进了这个文件，只换 .next 不换 server.js 会出现版本错配。
+ARG BASE=ghcr.io/st1341815/mmh:latest
+
+FROM ${BASE}
+
+# 整个 .next 换掉：服务端 chunk、客户端 static、routes manifest、BUILD_ID 都在里面。
+# 不合并旧目录——旧 BUILD_ID 留着会让 chunk 命中旧文件。
+RUN rm -rf /app/.next
+
+# standalone 产物：.next / server.js / package.json 一起铺到 /app。
+# 注意 .next/standalone 里也有 package.json，它才是运行时真正读的那份。
+COPY .next /app/.next
+COPY .next/standalone/server.js /app/server.js
+COPY .next/standalone/package.json /app/package.json
+
+# shared 与 relay 是运行时按路径读的（设置目录 catalog.json、relay 脚本）。
+COPY shared /app/shared
+COPY relay /app/relay
+
+# src 用**合并**而不是删除重建：standalone 的 src 是 outputFileTracing 算出的子集，
+# 里面可能有构建时判定「运行时需要」的文件。直接 rm -rf 再铺本地 src 会把它们换成本地
+# 那份，虽然通常是超集，但没必要冒这个险——用 COPY 覆盖同名文件即可。
+COPY src /app/src
+
+# prisma / public / docker-entrypoint.sh / data 全部沿用底座。
+
+# ⚠️ 必须收尾 chown：docker COPY **保留**源文件的属主与权限，本工作区的文件是
+#    `-rwx------ 1000:1001`，直接铺进镜像就是 `root:root 700`。
+#    而 docker-entrypoint.sh 会 `exec gosu node` 降权运行，node 用户读不了 700 的文件，
+#    启动直接 `EACCES: open '/app/server.js'`。
+#    原镜像里这些文件都是 `node:node 644`，这里对齐回去。
+RUN chown -R node:node /app/.next /app/server.js /app/package.json /app/shared /app/relay /app/src \
+ && chmod -R a+rX /app/.next /app/server.js /app/package.json /app/shared /app/relay /app/src

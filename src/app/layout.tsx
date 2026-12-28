@@ -37,8 +37,8 @@ const inter = localFont({
 });
 
 export const metadata: Metadata = {
-  applicationName: "MoneyMoneyHome",
-  title: "MoneyMoneyHome",
+  applicationName: "ONE记账",
+  title: "ONE记账",
   description: "Local-first family finance system",
   manifest: "/manifest.webmanifest",
   icons: {
@@ -54,7 +54,7 @@ export const metadata: Metadata = {
   },
   appleWebApp: {
     capable: true,
-    title: "MoneyMoneyHome",
+    title: "ONE记账",
     statusBarStyle: "default",
   },
   formatDetection: {

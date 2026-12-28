@@ -5,6 +5,7 @@ import { getHouseholdDisplayName } from "@/lib/household-display";
 import { useI18n } from "@/lib/i18n";
 import { getProductIntro } from "@/lib/product-intro";
 import { MmhLogo } from "@/components/MmhLogo";
+import { BRAND_NAME } from "@/lib/brand";
 import { withBasePath } from "@/lib/base-path";
 
 type HouseholdChoice = {
@@ -1552,7 +1553,7 @@ export function LoginPageClient({ householdName, fnosGatewayUser }: { householdN
             <div className="flex min-w-0 items-center gap-2">
               <MmhLogo size={40} />
               <div className="min-w-0">
-                <div className="truncate text-base font-semibold text-slate-800">{householdName ? currentHouseholdDisplayName : "MoneyMoneyHome"}</div>
+                <div className="truncate text-base font-semibold text-slate-800">{householdName ? currentHouseholdDisplayName : BRAND_NAME}</div>
                 {!householdName && <div className="text-[10px] font-medium uppercase tracking-[0.12em] text-slate-400">{t("login.productTagline")}</div>}
               </div>
             </div>

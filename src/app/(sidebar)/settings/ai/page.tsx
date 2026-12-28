@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db/prisma";
 import { decrypt, getOrCreateMasterKey, isEncrypted } from "@/lib/auth/encrypt";
 import AISettingsClient, { type InitialAiChannel } from "./client";
+import { requireFeature } from "@/components/settings/FeatureDisabledGuard";
 
 export const dynamic = "force-dynamic";
 
@@ -38,6 +39,12 @@ async function loadInitialAiConfig(): Promise<{
 }
 
 export default async function AISettingsPage() {
+  // 功能开关（2026-12-27）：AI 模型在设置首页被关掉后，这里直接敲地址也要挡住。
+  // 传函数而不是节点——关掉时连数据都不去查。
+  return requireFeature("ai", () => <AISettingsContent />);
+}
+
+async function AISettingsContent() {
   const initial = await loadInitialAiConfig().catch(() => ({ channels: [], activeModelId: null }));
 
   return (

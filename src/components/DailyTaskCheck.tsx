@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { dispatchFinanceDataChanged } from "@/lib/client/refresh";
+import { useFeatureEnabled } from "@/components/FeatureTogglesProvider";
 import {
   addReceiptNavFilled,
   publishExecutionReceipt,
@@ -112,6 +113,9 @@ const AUTOMATION_HEADER = "x-mmh-automation";
 export function DailyTaskCheck() {
   const running = useRef(false);
   const pathname = usePathname();
+  // 功能开关（2026-12-27）：计划任务关掉后不再调 auto-execute（会 403），
+  // 但后面那串净值/行情/收益的日常检查要继续跑——它们不是计划任务功能。
+  const scheduledTasksEnabled = useFeatureEnabled("scheduled-tasks");
 
   useEffect(() => {
     if (startupCheckCompleted || startupCheckStarted || running.current || startupCheckAttempts >= MAX_STARTUP_CHECK_ATTEMPTS) return;
@@ -124,12 +128,14 @@ export function DailyTaskCheck() {
       startupCheckAttempts += 1;
       running.current = true;
       try {
-        const planRes = await fetch("/api/v1/regular-invest/auto-execute", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
-        });
-        const planData = await planRes.json().catch(() => null);
-        assertOkResponse(planRes, planData, "scheduled task auto-execution");
+        const planRes = scheduledTasksEnabled
+          ? await fetch("/api/v1/regular-invest/auto-execute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", [AUTOMATION_HEADER]: "startup-check" },
+            })
+          : null;
+        const planData = planRes ? await planRes.json().catch(() => null) : null;
+        if (planRes) assertOkResponse(planRes, planData, "scheduled task auto-execution");
         // 服务端已有别的标签页/设备在跑同一轮时返回 busy：这一轮的计划执行交给它，
         // 这里不要再排一次队，也不要把 busy 当失败重试。后面的净值/行情/收益结转
         // 同样跳过——它们和那轮执行抢的是同一个连接池。
@@ -246,7 +252,7 @@ export function DailyTaskCheck() {
       if (retryTimer != null) window.clearTimeout(retryTimer);
       if (!running.current && !startupCheckCompleted) startupCheckStarted = false;
     };
-  }, [pathname]);
+  }, [pathname, scheduledTasksEnabled]);
 
   return null;
 }

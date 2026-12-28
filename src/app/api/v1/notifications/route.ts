@@ -5,6 +5,7 @@ import { loadMissingRecoveryUsers } from "@/lib/server/account-recovery";
 import { getHouseholdBaseCurrency } from "@/lib/server/fx-rates";
 import { getHouseholdScope } from "@/lib/server/household-scope";
 import { loadNotificationFeed } from "@/lib/server/notification-feed";
+import { getFeatureToggles } from "@/lib/server/feature-toggles";
 import { logger } from "@/lib/logger";
 
 /**
@@ -23,17 +24,26 @@ export async function GET(req: NextRequest) {
   try {
     const { householdId } = await getHouseholdScope();
     const baseCurrency = await getHouseholdBaseCurrency(householdId);
-    const feed = await loadNotificationFeed({
-      householdId,
-      accountLabelFields: accountLabelFieldsFromRequest(req),
-      baseCurrency,
-    });
+    const [feed, featureToggles] = await Promise.all([
+      loadNotificationFeed({
+        householdId,
+        accountLabelFields: accountLabelFieldsFromRequest(req),
+        baseCurrency,
+      }),
+      getFeatureToggles(),
+    ]);
+    // 功能开关（2026-12-27）：「计划任务」关掉后，通知栏里不再出现计划任务的到期提醒 /
+    // 逾期计数（提醒行点进去只有隐藏的 /regular-invest，留着只会让人困惑）。
+    // 执行回执（真实落账记录）与账单导入等其它消息不动。
+    const visibleFeed = featureToggles["scheduled-tasks"]
+      ? feed
+      : { ...feed, reminders: [], overdueAutoCount: 0 };
     // 账号找回能力不是"消息"，但它决定账簿能不能再被打开，所以跟着同一次轮询一起下发。
     const missingRecoveryUsers = await loadMissingRecoveryUsers(householdId);
     return NextResponse.json({
       ok: true,
       serverTime: new Date().toISOString(),
-      ...feed,
+      ...visibleFeed,
       accountRecovery: { missingUsers: missingRecoveryUsers },
     });
   } catch (error) {

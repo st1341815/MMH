@@ -18,6 +18,11 @@ type SettingsCatalogGroupView = {
 
 type SettingsCatalogViewProps = {
   title: string;
+  /**
+   * 设置目录分组。功能开关关掉的项（AI 模型 / MCP 接入说明 / 基金 API /
+   * 股票行情 API）由服务端先行剔除（2026-12-27 二次改：关掉就整个不显示，
+   * 不再是「灰掉的卡片 + 开关」）。开关本身只在「个性化设置 → 功能开关」里。
+   */
   groups: SettingsCatalogGroupView[];
   hideDescriptions: boolean;
 };
@@ -134,13 +139,15 @@ export function SettingsCatalogView({ title, groups, hideDescriptions }: Setting
                     prefetch={false}
                     className="group rounded-xl border border-slate-200 bg-white px-4 py-3 transition-colors hover:border-blue-200 hover:bg-blue-50/40"
                   >
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-start gap-3">
                       <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-500 transition-colors group-hover:bg-blue-100 group-hover:text-blue-600">
                         <SettingsCatalogIcon icon={item.icon} className="h-4 w-4" />
                       </span>
-                      <span className="min-w-0" title={hideDescriptions ? item.description : undefined}>
+                      <span className="min-w-0 flex-1" title={hideDescriptions ? item.description : undefined}>
                         <span className="block text-sm font-medium text-slate-800">{item.label}</span>
-                        {hideDescriptions ? null : <span className="mt-0.5 block truncate text-xs text-slate-500">{item.description}</span>}
+                        {hideDescriptions ? null : (
+                          <span className="mt-0.5 block truncate text-xs text-slate-500">{item.description}</span>
+                        )}
                       </span>
                     </div>
                   </Link>
