@@ -1,8 +1,23 @@
 'use client';
 
-import { ChevronDown } from 'lucide-react';
-import { useRouter } from 'next/navigation';
-import { useState, useTransition } from 'react';
+/**
+ * 报表切换条（2026-12-27 建立，2026-12-28 改胶囊模式）。
+ *
+ * 常驻平铺的页签条：全部选项一眼可见、一次点击直达，没有展开 / 收起状态，
+ * 也没有遮罩浮层；挂在顶部导航栏正下方的 `page-header` 里。
+ * 窄屏放不下时整行折到第二行（每个页签 `whitespace-nowrap` 不拆字），
+ * 不横向滚动、不隐藏。
+ *
+ * 2026-12-28 用户要求：样式统一成**胶囊**，和「收支记录」页头那条账号胶囊一致，
+ * 所以类名走 `capsuleNavItemClass()`（见 `capsuleNav.ts`），不要在这里另写一套。
+ * 页头里的 page-title 也同日去掉，页签条自己就是页头唯一的文本。
+ *
+ * 导航仍是 Next.js `<Link>`（`scroll={false}`）：切报表只换 query，页面滚动位置不动。
+ */
+
+import Link from "next/link";
+
+import { capsuleNavItemClass } from "@/components/capsuleNav";
 
 export interface ReportItem {
   value: string;
@@ -16,48 +31,25 @@ interface ReportSelectorProps {
 }
 
 export function ReportSelector({ currentType, items }: ReportSelectorProps) {
-  const [open, setOpen] = useState(false);
-  const router = useRouter();
-  const [isPending, startTransition] = useTransition();
-
-  const currentReport = items.find((item) => item.value === currentType) ?? items[0];
-
   return (
-    <div className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-blue-600 px-4 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700"
-      >
-        <span>{currentReport.label}</span>
-        <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
-      </button>
-
-      {open ? (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 w-44 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
-            {items.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  startTransition(() => router.push(item.href, { scroll: false }));
-                }}
-                disabled={isPending}
-                className={`block w-full px-4 py-2 text-left text-xs transition disabled:cursor-wait disabled:opacity-60 ${
-                  item.value === currentReport.value
-                    ? "bg-blue-50 font-medium text-blue-700"
-                    : "text-slate-700 hover:bg-slate-50"
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        </>
-      ) : null}
-    </div>
+    <nav
+      aria-label="报表切换"
+      className="flex min-w-0 flex-1 flex-wrap items-center gap-1"
+    >
+      {items.map((item) => {
+        const active = item.value === currentType;
+        return (
+          <Link
+            key={item.value}
+            href={item.href}
+            scroll={false}
+            aria-current={active ? "page" : undefined}
+            className={capsuleNavItemClass(active)}
+          >
+            {item.label}
+          </Link>
+        );
+      })}
+    </nav>
   );
 }

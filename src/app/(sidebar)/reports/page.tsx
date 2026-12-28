@@ -110,7 +110,8 @@ function reportMenuItems(
   t: (key: string) => string,
 ): ReportItem[] {
   return [
-    { value: "income-expense", label: t("reports.menu.incomeExpense"), href: "/reports" },
+    // 2026-12-28 用户要求：二级菜单最前端那个空页签（income-expense）整个清掉，不占位。
+    // 「收支统计表」是 /reports 的默认视图，没有这个页签也能从侧栏/顶栏「报表」回到它。
     { value: "expense-breakdown", label: t("reports.menu.expenseBreakdown"), href: "/reports?report=expense-breakdown" },
     { value: "investment-profit", label: t("reports.menu.investmentProfit"), href: investmentHref },
     { value: "stock-holdings", label: t("reports.menu.stockHoldings"), href: stockHref },
@@ -562,14 +563,13 @@ export default async function ReportsPage({
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="page-header">
-          <div className="flex h-12 items-center justify-between px-4">
-            <div className="text-sm page-title">{t("reports.page.title")}</div>
-            <div className="flex items-center gap-2">
-              <ReportSelector
-                currentType="investment-profit"
-                items={reportMenuItems("investment-profit", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
-              />
-            </div>
+          <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1">
+            {/* 2026-12-28 用户要求：报表二级菜单（页签条）最前面不再有任何文字。
+                原先这里有个 page-title「报表」，正好压在页签条左边、挡在「费用明细图」前面，已去掉。 */}
+            <ReportSelector
+              currentType="investment-profit"
+              items={reportMenuItems("investment-profit", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
+            />
           </div>
         </header>
 
@@ -759,14 +759,12 @@ export default async function ReportsPage({
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="page-header">
-          <div className="flex h-12 items-center justify-between px-4">
-            <div className="text-sm page-title">{t("reports.menu.stockHoldings")}</div>
-            <div className="flex items-center gap-2">
-              <ReportSelector
-                currentType="stock-holdings"
-                items={reportMenuItems("stock-holdings", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
-              />
-            </div>
+          <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1">
+            {/* 2026-12-28 同上：页头只留页签条，页标题文本去掉。 */}
+            <ReportSelector
+              currentType="stock-holdings"
+              items={reportMenuItems("stock-holdings", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
+            />
           </div>
         </header>
 
@@ -935,14 +933,12 @@ export default async function ReportsPage({
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="page-header">
-          <div className="flex h-12 items-center justify-between px-4">
-            <div className="text-sm page-title">{t("reports.menu.fundHoldings")}</div>
-            <div className="flex items-center gap-2">
-              <ReportSelector
-                currentType="fund-holdings"
-                items={reportMenuItems("fund-holdings", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
-              />
-            </div>
+          <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1">
+            {/* 2026-12-28 同上：页头只留页签条，页标题文本去掉。 */}
+            <ReportSelector
+              currentType="fund-holdings"
+              items={reportMenuItems("fund-holdings", currentInvestmentHref, currentStockHref, currentFundHref, currentStatisticsHref, t)}
+            />
           </div>
         </header>
 
@@ -978,7 +974,7 @@ export default async function ReportsPage({
               </a>
             </div>
             <div className="shrink-0">
-              <FundPortfolioTrendChart initialData={{ ok: true, ...fundTrendData }} collapsible />
+              <FundPortfolioTrendChart initialData={{ ok: true, ...fundTrendData }} />
             </div>
             <FundHoldingReport
               rows={fundReport.rows}
@@ -1104,21 +1100,20 @@ export default async function ReportsPage({
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="page-header">
-          <div className="flex h-12 items-center justify-between px-4">
-            <div className="text-sm page-title">{t("reports.page.title")}</div>
-            <div className="flex items-center gap-2">
-              <ReportSelector
-                currentType="expense-breakdown"
-                items={reportMenuItems(
-                  "expense-breakdown",
-                  buildReportHref("investment-profit", "day", currentYear, currentMonth),
-                  buildReportHref("stock-holdings"),
-                  buildReportHref("fund-holdings"),
-                  buildStatisticsHref(currentYear),
-                  t,
-                )}
-              />
-            </div>
+          <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1">
+            {/* 2026-12-28 用户要求：报表二级菜单（页签条）最前面不再有任何文字。
+                原先这里有个 page-title「报表」，正好压在页签条左边、挡在「费用明细图」前面，已去掉。 */}
+            <ReportSelector
+              currentType="expense-breakdown"
+              items={reportMenuItems(
+                "expense-breakdown",
+                buildReportHref("investment-profit", "day", currentYear, currentMonth),
+                buildReportHref("stock-holdings"),
+                buildReportHref("fund-holdings"),
+                buildStatisticsHref(currentYear),
+                t,
+              )}
+            />
           </div>
         </header>
 
@@ -1323,21 +1318,19 @@ export default async function ReportsPage({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="page-header">
-        <div className="flex h-12 items-center justify-between px-4">
-          <div className="text-sm page-title">{t("reports.page.title")}</div>
-          <div className="flex items-center gap-2">
-            <ReportSelector
-              currentType="income-expense"
-              items={reportMenuItems(
-                "income-expense",
-                buildReportHref("investment-profit", "day", currentYear, currentMonth),
-                buildReportHref("stock-holdings"),
-                buildReportHref("fund-holdings"),
-                buildStatisticsHref(currentYear),
-                t,
-              )}
-            />
-          </div>
+        <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1">
+          {/* 2026-12-28 同上：页头只留页签条，页标题文本去掉。 */}
+          <ReportSelector
+            currentType="income-expense"
+            items={reportMenuItems(
+              "income-expense",
+              buildReportHref("investment-profit", "day", currentYear, currentMonth),
+              buildReportHref("stock-holdings"),
+              buildReportHref("fund-holdings"),
+              buildStatisticsHref(currentYear),
+              t,
+            )}
+          />
         </div>
       </header>
 

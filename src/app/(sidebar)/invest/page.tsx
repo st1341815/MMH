@@ -2,6 +2,7 @@ import { prisma } from "@/lib/db/prisma";
 import { AccountKind, TransactionType } from "@prisma/client";
 import { computeInvestBalances } from "@/lib/invest-balance";
 import { InvestHeaderSync } from "@/components/InvestHeaderSync";
+import { capsuleNavItemClass } from "@/components/capsuleNav";
 import { buildAccountDisplayOption, normalizeCreditCardLabelTemplate, accountRenderSettings } from "@/lib/account-display";
 import { toNumber } from "@/lib/date-utils";
 import { formatMoneyYuan, formatPercent } from "@/lib/format";
@@ -252,8 +253,8 @@ export default async function InvestPage({ searchParams }: { searchParams: Promi
           <div className="flex items-center gap-4">
             <div className="text-sm page-title">{t("invest.title")}</div>
             <div className="flex items-center gap-1">
-              <Link href="/invest?tab=overview" className={`h-7 px-3 rounded text-xs flex items-center ${tab === "overview" ? "bg-blue-50 text-blue-700 font-medium" : "text-slate-500 hover:text-slate-700"}`}>{t("invest.overview")}</Link>
-              <Link href="/invest?tab=stats" className={`h-7 px-3 rounded text-xs flex items-center ${tab === "stats" ? "bg-blue-50 text-blue-700 font-medium" : "text-slate-500 hover:text-slate-700"}`}>{t("invest.stats")}</Link>
+              <Link href="/invest?tab=overview" className={capsuleNavItemClass(tab === "overview")}>{t("invest.overview")}</Link>
+              <Link href="/invest?tab=stats" className={capsuleNavItemClass(tab === "stats")}>{t("invest.stats")}</Link>
             </div>
           </div>
           <InvestHeaderSync />

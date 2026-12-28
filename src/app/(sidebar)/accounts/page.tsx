@@ -6,6 +6,7 @@ import Link from "next/link";
 
 import { buildAccountDisplayOption, normalizeCreditCardLabelTemplate, accountRenderSettings } from "@/lib/account-display";
 import { TopEntryLauncher } from "@/components/TopEntryLauncher";
+import { capsuleNavItemClass } from "@/components/capsuleNav";
 import { DepositEntryHost } from "@/components/DepositEntryHost";
 import { BondEntryHost } from "@/components/BondEntryHost";
 import { createTransaction, editInvestment } from "@/lib/server/sidebar-actions/transaction-actions";
@@ -568,15 +569,9 @@ export default async function AccountsPage({ searchParams }: { searchParams: Sea
 }
 
 function TabLink({ href, active, label }: { href: string; active: boolean; label: string }) {
+  // 2026-12-28：二级菜单统一胶囊（同「收支记录」页头账号胶囊）。
   return (
-    <Link
-      href={href}
-      className={`rounded-lg px-4 py-2 text-sm transition-colors ${
-        active
-          ? "bg-white text-blue-700 shadow-sm ring-1 ring-blue-100"
-          : "text-slate-500 hover:bg-white/70 hover:text-slate-700"
-      }`}
-    >
+    <Link href={href} className={capsuleNavItemClass(active)} aria-current={active ? "page" : undefined}>
       {label}
     </Link>
   );

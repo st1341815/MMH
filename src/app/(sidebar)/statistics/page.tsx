@@ -74,7 +74,8 @@ function buildStatisticsReportMenuItems(year: number, t: (key: string) => string
   fundQuery.set("report", "fund-holdings");
 
   return [
-    { value: "income-expense", label: t("reports.menu.incomeExpense"), href: "/reports" },
+    // 2026-12-28 用户要求：二级菜单最前端那个空页签（income-expense）整个清掉，不占位。
+    { value: "expense-breakdown", label: t("reports.menu.expenseBreakdown"), href: "/reports?report=expense-breakdown" },
     { value: "investment-profit", label: t("reports.menu.investmentProfit"), href: `/reports?${investmentQuery.toString()}` },
     { value: "stock-holdings", label: t("reports.menu.stockHoldings"), href: `/reports?${stockQuery.toString()}` },
     { value: "fund-holdings", label: t("reports.menu.fundHoldings"), href: `/reports?${fundQuery.toString()}` },
@@ -553,8 +554,8 @@ export default async function StatisticsPage({ searchParams }: { searchParams: P
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <header className="page-header flex items-center justify-between gap-3 px-3 py-3 md:px-6">
-        <h1 className="text-lg page-title">{t("statistics.title")}</h1>
+      <header className="page-header flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 md:px-6">
+        <h1 className="shrink-0 text-lg page-title">{t("statistics.title")}</h1>
         <ReportSelector
           currentType="cash-statistics"
           items={buildStatisticsReportMenuItems(year, t)}
